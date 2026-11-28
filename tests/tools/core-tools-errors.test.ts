@@ -214,6 +214,40 @@ describe('astronomy_get_moon_phase', () => {
 });
 
 describe('astronomy_get_rise_set — boundaries and contracts', () => {
+  it.each([
+    { elevation: 4392, height_above_horizon: 4893 },
+    { elevation: 100_002, height_above_horizon: 1 },
+    { elevation: 100_000, height_above_horizon: 1 },
+  ])('reports invalid horizon geometry on both surfaces for %j', async (geometry) => {
+    const result = await runToolContract(getRiseSetTool, {
+      body: 'sun',
+      ...SEATTLE,
+      ...geometry,
+      start: '2026-11-21T20:00:00Z',
+    });
+    const hint = declaredRecovery(getRiseSetTool.errors, 'invalid_horizon');
+    expect(result.isError).toBe(true);
+    expect(errorEnvelope(result)).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_horizon', recovery: { hint } },
+    });
+    expect(allText(result)).toContain(`Recovery: ${hint}`);
+  });
+
+  it('rejects a negative horizon height and accepts reference terrain at -500 m', async () => {
+    const input = {
+      body: 'sun' as const,
+      ...SEATTLE,
+      elevation: 4392,
+      start: '2026-11-21T20:00:00Z',
+    };
+    expect(getRiseSetTool.input.safeParse({ ...input, height_above_horizon: -1 }).success).toBe(
+      false,
+    );
+    const result = await runToolContract(getRiseSetTool, { ...input, height_above_horizon: 4892 });
+    expect(result.isError).toBeFalsy();
+    expect(getRiseSetTool.output.parse(result.structuredContent).events[0]?.set_utc).toBeDefined();
+  });
   it('fails time_out_of_range outside the supported span', () => {
     const ctx = createMockContext({ errors: getRiseSetTool.errors });
     const input = getRiseSetTool.input.parse({
@@ -427,6 +461,37 @@ describe('astronomy_get_rise_set — a count past the per-call cap', () => {
       );
       for (const page of [first, second]) expect(allText(page.result)).toContain(page.out.notice!);
     }
+  });
+
+  it('retains the dipped horizon through two continuation pages', async () => {
+    const input = {
+      body: 'sun' as const,
+      latitude: 46.8523,
+      longitude: -121.7603,
+      elevation: 4392,
+      height_above_horizon: 3000,
+      start: '2026-11-21T20:00:00Z',
+    };
+    const first = await call({ ...input, count: 65 });
+    const second = await call({ ...input, ...resumeOf(first.out.notice) });
+    const third = await call({ ...input, ...resumeOf(second.out.notice) });
+    expect([first.out.events.length, second.out.events.length, third.out.events.length]).toEqual([
+      31, 31, 3,
+    ]);
+    for (const page of [first, second]) {
+      expect(page.out.notice).toContain('Keep height_above_horizon 3000.');
+      expect(allText(page.result)).toContain(page.out.notice!);
+    }
+    expect(third.out.notice).toBeUndefined();
+    const whole = getEphemerisService().riseSet(
+      { kind: 'body', body: 'sun' },
+      { ...input, heightAboveHorizon: 3000 },
+      new Date(input.start),
+      65,
+    );
+    expect([...first.out.events, ...second.out.events, ...third.out.events].map(wireKey)).toEqual(
+      whole.map(serviceKey),
+    );
   });
 
   it('resumes just past the lower culmination of a last cycle that has no set', async () => {
@@ -1993,7 +2058,19 @@ describe('astronomy_list_visible — boundaries and validation', () => {
     expect(result.total_count).toBe(0);
   });
 
-  it('format() opens with the sky-condition header carrying sun altitude and visible count', async () => {
+  it('uses a singular headline when one body meets the altitude filter', async () => {
+    const result = await runToolContract(listVisibleTool, {
+      ...SEATTLE,
+      time: '2026-11-22T06:00:00Z',
+      min_altitude: 50,
+    });
+    const out = listVisibleTool.output.parse(result.structuredContent);
+    expect(out.total_count).toBe(1);
+    expect(out.bodies[0]?.body).toBe('moon');
+    expect(allText(result)).toContain('1 body returned');
+  });
+
+  it('format() opens with the sky-condition header carrying sun altitude and returned count', async () => {
     const ctx = createMockContext({ errors: listVisibleTool.errors });
     const input = listVisibleTool.input.parse({ ...SEATTLE, time: '2024-06-21T20:00:00Z' });
     const result = await listVisibleTool.handler(input, ctx);
@@ -2003,7 +2080,7 @@ describe('astronomy_list_visible — boundaries and validation', () => {
     expect(header).toContain('Sky:');
     expect(header).toContain(result.sky_condition);
     expect(header).toContain(`${result.sun_altitude_degrees.toFixed(1)}°`);
-    expect(header).toContain(`${result.total_count} bodies visible`);
+    expect(header).toContain(`${result.total_count} bodies returned`);
   });
 
   it('rejects a min_altitude above 90', () => {

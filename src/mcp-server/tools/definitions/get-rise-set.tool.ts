@@ -181,7 +181,16 @@ export const getRiseSetTool = tool('astronomy_get_rise_set', {
     elevation: z
       .number()
       .default(0)
-      .describe('Observer elevation in meters above sea level. Default 0.'),
+      .describe(
+        'Observer elevation in meters above sea level. Default 0. Sets the observer position and, with height_above_horizon, the reference terrain elevation used for refraction.',
+      ),
+    height_above_horizon: z
+      .number()
+      .min(0)
+      .default(0)
+      .describe(
+        'Height in meters above the reference terrain or sea. Default 0 for a level horizon. Positive values model horizon dip without local obstructions. The reference terrain elevation is elevation minus this height and must be between -500 and 100,000 m. This height does not change the geometric angles used for twilight.',
+      ),
     start: z
       .string()
       .optional()
@@ -257,6 +266,14 @@ export const getRiseSetTool = tool('astronomy_get_rise_set', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_horizon',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'The reference terrain is outside the modeled elevation range or the elevations do not produce a finite refracted horizon dip.',
+      recovery:
+        'Use meters for elevation and height_above_horizon. Set the height to the nonnegative difference between observer and terrain elevations, keep terrain between -500 and 100,000 m, and lower extreme observer elevations.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'body_required',
       code: JsonRpcErrorCode.InvalidParams,
       when: 'Neither a `body` nor a `star` was supplied.',
@@ -272,6 +289,7 @@ export const getRiseSetTool = tool('astronomy_get_rise_set', {
       latitude: input.latitude,
       longitude: input.longitude,
       elevation: input.elevation,
+      heightAboveHorizon: input.height_above_horizon,
     };
 
     /**
@@ -306,13 +324,17 @@ export const getRiseSetTool = tool('astronomy_get_rise_set', {
        * names no call: that one would fail time_out_of_range.
        */
       const returned = `Returned ${events.length} of the ${input.count} requested cycles (${RISE_SET_PER_CALL} per call).`;
+      const sameHeight =
+        input.height_above_horizon > 0
+          ? ` Keep height_above_horizon ${input.height_above_horizon}.`
+          : '';
       ctx.enrich.truncated({
         shown: events.length,
         cap: RISE_SET_PER_CALL,
         guidance:
           resumeAt.getUTCFullYear() > SUPPORTED_SPAN.lastYear
             ? `${returned} The next cycle starts past the end of the supported span (${SUPPORTED_SPAN.lastYear}), so no call can continue the series.`
-            : `${returned} Re-call with start ${resumeAt.toISOString()} and count ${input.count - events.length} for the rest.`,
+            : `${returned}${sameHeight} Re-call with start ${resumeAt.toISOString()} and count ${input.count - events.length} for the rest.`,
       });
     }
 

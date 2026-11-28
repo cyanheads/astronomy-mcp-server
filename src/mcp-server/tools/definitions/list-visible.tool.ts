@@ -1,8 +1,6 @@
 /**
- * @fileoverview astronomy_list_visible — the workflow flagship. For a location and
- *   instant, iterate every naked-eye body (and optionally catalog stars), filter to
- *   above the horizon, rank brightest-and-highest first, annotate each with a
- *   visibility note, and gate the whole sky by the Sun's altitude.
+ * @fileoverview astronomy_list_visible — rank naked-eye bodies and optional catalog
+ *   stars that meet an altitude filter. Report visibility notes and sky conditions.
  * @module mcp-server/tools/definitions/list-visible.tool
  */
 
@@ -22,15 +20,19 @@ import { SkyPositionOutput } from './get-sky-position.tool.js';
  */
 const VisibleBodySchema = SkyPositionOutput.omit({ body_metadata: true })
   .extend({
-    rank: z.number().describe('1-based rank, brightest-and-highest first.'),
+    rank: z
+      .number()
+      .describe(
+        '1-based rank. Above-horizon bodies come first. Each group is sorted by magnitude, with higher altitude breaking ties.',
+      ),
     visibility_note: z
       .string()
       .describe(
-        'Server-computed one-line headline from real values, e.g. "Venus, mag -4.1, 12° above the W horizon — very bright". It states when the conditions hide a body: "daylight, not naked-eye visible" when the Sun is up, "N° from the Sun, lost in glare" within 15° of the Sun, and "civil twilight, sky still bright" in civil twilight. The Moon and a negative-magnitude Venus take no daylight or twilight caveat, being visible in a blue sky; the Sun takes none.',
+        'One-line visibility note. A body at or below the horizon is marked not visible. Above the horizon, the note flags daylight, glare within 15° of the Sun, or civil twilight when applicable. The Moon and negative-magnitude Venus are exempt from daylight and twilight caveats. The Sun is exempt from sky-condition and glare caveats.',
       ),
   })
   .describe(
-    'A sky position above the horizon, with its rank and a plain-language visibility note.',
+    'A sky position that meets the altitude filter, with its rank and a plain-language visibility note.',
   );
 
 export const ListVisibleOutput = z.object({
@@ -42,11 +44,11 @@ export const ListVisibleOutput = z.object({
   sun_altitude_degrees: z
     .number()
     .describe("The Sun's altitude in degrees that produced the sky condition."),
-  total_count: z.number().describe('Number of bodies returned above the minimum-altitude filter.'),
+  total_count: z.number().describe('Number of bodies meeting the minimum-altitude filter.'),
   bodies: z
     .array(VisibleBodySchema)
     .describe(
-      'Every body (and optional star) above the minimum-altitude filter, ranked brightest-and-highest first.',
+      'Bodies and optional stars meeting the altitude filter. Above-horizon bodies rank first, then each group is ordered by magnitude and altitude.',
     ),
 });
 
@@ -55,7 +57,7 @@ export type ListVisibleOutputType = z.infer<typeof ListVisibleOutput>;
 export const listVisibleTool = tool('astronomy_list_visible', {
   title: 'astronomy-mcp-server: list visible bodies',
   description:
-    'The one-call "what is up right now" answer. For an observer location and instant, iterate every naked-eye solar-system body (and, with include_stars, the bundled bright stars), compute altitude and azimuth, keep those above the horizon, rank them brightest-and-highest first, and attach a plain-language visibility note to each, along with its angular distance from the Sun. The whole sky is gated by the Sun\'s altitude into daylight / civil / nautical / astronomical twilight / dark, returned alongside the list, and each note says when daylight, civil twilight, or the Sun\'s glare hides or dims that body. `time` is a single evaluation instant, not a window — for "tonight" pass a time after astronomical dusk (use astronomy_get_rise_set on the sun to find it). Default elevation 0 m; use min_altitude to skip objects grazing the horizon. This server does not geocode — resolve coordinates upstream first; pass an IANA timezone for observer-local times on each body.',
+    'List naked-eye solar-system bodies and optional catalog stars for an observer location and instant. Returns altitude, azimuth, angular distance from the Sun, and a visibility note for each body meeting min_altitude. Above-horizon bodies rank first. Within each group, brighter bodies rank first, with higher altitude breaking ties. Notes flag horizon obstruction, daylight, civil twilight, or glare where applicable. The Sun’s altitude determines the returned sky condition. For tonight, use astronomy_get_rise_set on the Sun and pass an instant after astronomical dusk. Default elevation is 0 m. Resolve coordinates upstream and pass an IANA timezone for observer-local times.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
   input: z.object({
     latitude: z
@@ -90,7 +92,7 @@ export const listVisibleTool = tool('astronomy_list_visible', {
       .max(90)
       .default(0)
       .describe(
-        'Minimum altitude in degrees to include a body. Default 0 (above the horizon); use e.g. 5 to require clearance.',
+        'Inclusive minimum altitude in degrees. Default 0. Use a positive value such as 5 to require clearance or a negative value to include below-horizon bodies.',
       ),
     include_stars: z
       .boolean()
@@ -192,11 +194,12 @@ export const listVisibleTool = tool('astronomy_list_visible', {
    * That runs a full sky sweep about 1.5x longer than the bare line.
    */
   format: (r) => {
+    const bodyNoun = r.total_count === 1 ? 'body' : 'bodies';
     const lines: string[] = [
-      `Sky: ${r.sky_condition} (Sun ${num(r.sun_altitude_degrees, 1, '°')}) — ${r.total_count} bodies visible`,
+      `Sky: ${r.sky_condition} (Sun ${num(r.sun_altitude_degrees, 1, '°')}) — ${r.total_count} ${bodyNoun} returned`,
     ];
     if (r.bodies.length === 0) {
-      lines.push('No bodies above the minimum-altitude filter at this instant.');
+      lines.push('No bodies meet the minimum-altitude filter at this instant.');
     }
     /** Round to `digits` with an optional unit suffix; null reads as "n/a", untailed. */
     const orNa = (v: number | null, digits: number, suffix = '') =>
@@ -207,7 +210,7 @@ export const listVisibleTool = tool('astronomy_list_visible', {
       lines.push(`## ${b.rank}. ${b.body} — ${b.visibility_note}`);
       lines.push(
         [
-          `alt ${num(b.horizontal.altitude_degrees, 1, '°')} az ${num(b.horizontal.azimuth_degrees, 1, '°')} (${b.horizontal.above_horizon ? 'above' : 'below'} horizon)`,
+          `alt ${num(b.horizontal.altitude_degrees, 1, '°')} az ${num(b.horizontal.azimuth_degrees, 1, '°')} (${b.horizontal.altitude_degrees === 0 ? 'at' : b.horizontal.above_horizon ? 'above' : 'below'} horizon)`,
           `RA ${num(b.equatorial.ra_hours, 2, 'h')} Dec ${num(b.equatorial.dec_degrees, 1, '°')}`,
           // Significant figures, not fixed decimals — `toFixed(3)` rendered the Moon
           // as "0.003 AU", 13% high.

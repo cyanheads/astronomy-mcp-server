@@ -74,6 +74,11 @@ export interface ObserverInput {
   longitude: number;
 }
 
+/** A rise/set observer can model a horizon formed by lower reference terrain. */
+export interface RiseSetObserverInput extends ObserverInput {
+  heightAboveHorizon?: number;
+}
+
 /** Equatorial coordinates, normalized to sidereal hours + degrees. */
 export interface EquatorialCoords {
   decDegrees: number;

@@ -7,7 +7,7 @@
  */
 
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { findEventsTool } from '@/mcp-server/tools/definitions/find-events.tool.js';
 import { getMoonPhaseTool } from '@/mcp-server/tools/definitions/get-moon-phase.tool.js';
 import { getRiseSetTool } from '@/mcp-server/tools/definitions/get-rise-set.tool.js';
@@ -302,6 +302,53 @@ describe('astronomy_get_rise_set', () => {
   const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
     result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
 
+  const RAINIER = {
+    body: 'sun',
+    latitude: 46.8523,
+    longitude: -121.7603,
+    elevation: 4392,
+    start: '2026-11-21T20:00:00Z',
+    count: 2,
+    timezone: 'America/Los_Angeles',
+  } as const;
+
+  it('pins the level-horizon Rainier default on both surfaces', async () => {
+    const result = await runToolContract(getRiseSetTool, RAINIER);
+    const out = getRiseSetTool.output.parse(result.structuredContent);
+    expect(out.events[0]).toMatchObject({
+      rise_utc: null,
+      set_utc: '2026-11-22T00:25:26.148Z',
+      set_local: '2026-11-21T16:25:26-08:00',
+    });
+    expect(out.events[1]?.rise_utc).toBe('2026-11-22T15:21:29.299Z');
+    expect(textOf(result)).toContain('2026-11-21T16:25:26-08:00');
+  });
+
+  it('includes horizon dip in the Rainier crossings on both client surfaces', async () => {
+    const result = await runToolContract(getRiseSetTool, {
+      ...RAINIER,
+      height_above_horizon: 3000,
+    });
+    expect(result.isError).toBeFalsy();
+    const out = getRiseSetTool.output.parse(result.structuredContent);
+    expect(out.events[0]).toMatchObject({
+      rise_utc: null,
+      set_utc: '2026-11-22T00:38:55.232Z',
+      set_local: '2026-11-21T16:38:55-08:00',
+    });
+    const nextRise = out.events[1]?.rise_utc ?? '';
+    expect(Math.abs(Date.parse(nextRise) - Date.parse('2026-11-22T15:07:57.357Z'))).toBeLessThan(
+      100,
+    );
+    const text = textOf(result);
+    expect(text).toContain('2026-11-22T00:38:55.232Z');
+    expect(text).toContain('2026-11-21T16:38:55-08:00');
+    expect(text).toContain(nextRise);
+    const zero = await runToolContract(getRiseSetTool, { ...RAINIER, height_above_horizon: 0 });
+    const omitted = await runToolContract(getRiseSetTool, RAINIER);
+    expect(zero).toEqual(omitted);
+  });
+
   it('returns the night in progress after sunset on both surfaces', async () => {
     // 19:00 local in Seattle, after the 18:22 sunset.
     const start = '2026-10-15T02:00:00Z';
@@ -479,6 +526,66 @@ describe('astronomy_find_events', () => {
 });
 
 describe('astronomy_list_visible', () => {
+  it('ranks above-horizon bodies first and flags others on both client surfaces', async () => {
+    const result = await runToolContract(listVisibleTool, {
+      ...SEATTLE,
+      time: '2026-11-22T06:00:00Z',
+      min_altitude: -15,
+    });
+    const out = listVisibleTool.output.parse(result.structuredContent);
+    expect(out.bodies.map((b) => [b.body, b.rank, b.horizontal.above_horizon])).toEqual([
+      ['moon', 1, true],
+      ['saturn', 2, true],
+      ['jupiter', 3, false],
+      ['mars', 4, false],
+    ]);
+    const block = result.content[0];
+    const text = block?.type === 'text' ? block.text : '';
+    expect(text).toContain('4 bodies returned');
+    for (const b of out.bodies) {
+      expect(text).toContain(`## ${b.rank}. ${b.body} — ${b.visibility_note}`);
+      if (!b.horizontal.above_horizon)
+        expect(b.visibility_note).toMatch(/ — below the horizon, not visible$/);
+    }
+  });
+  it('includes Venus at exactly zero altitude and labels it at the horizon', async () => {
+    const service = getEphemerisService();
+    const position = service.position.bind(service);
+    const spy = vi.spyOn(service, 'position').mockImplementation((...args) => {
+      const result = position(...args);
+      if (result.body === 'venus') {
+        result.horizontal.altitudeDegrees = 0;
+        result.horizontal.aboveHorizon = false;
+      }
+      return result;
+    });
+    try {
+      const result = await runToolContract(listVisibleTool, {
+        ...SEATTLE,
+        time: '2026-11-22T06:00:00Z',
+        min_altitude: 0,
+      });
+      const out = listVisibleTool.output.parse(result.structuredContent);
+      const venus = out.bodies.at(-1);
+      expect(venus).toMatchObject({
+        body: 'venus',
+        horizontal: { altitude_degrees: 0, above_horizon: false },
+      });
+      const horizonNote = 'at the N horizon — at the horizon, not visible';
+      expect.soft(venus?.visibility_note).toContain(horizonNote);
+      const block = result.content[0];
+      const text = block?.type === 'text' ? block.text : '';
+      const lines = text.split('\n');
+      const headlineIndex = lines.findIndex((line) =>
+        line.startsWith(`## ${venus?.rank}. venus —`),
+      );
+      expect.soft(lines[headlineIndex]).toContain(horizonNote);
+      expect(lines[headlineIndex + 1]).toContain('(at horizon)');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('returns a ranked list with the sky-condition gate fields in the output', async () => {
     const ctx = createMockContext({ errors: listVisibleTool.errors });
     const input = listVisibleTool.input.parse({ ...SEATTLE, time: '2024-06-21T20:00:00Z' });

@@ -16,7 +16,6 @@ import {
   type Apsis,
   ApsisKind,
   type AstroTime,
-  Atmosphere,
   Body,
   Constellation,
   DefineStar,
@@ -56,7 +55,6 @@ import {
   SearchMoonQuarter,
   SearchPlanetApsis,
   SearchRelativeLongitude,
-  SearchRiseSet,
   Seasons,
   Spherical,
   VectorFromSphere,
@@ -64,6 +62,7 @@ import {
 import { BODY_META } from './body-data.js';
 import { parseIsoInstant } from './iso-time.js';
 import { findShower, METEOR_SHOWERS, type MeteorShower } from './meteor-showers.js';
+import { riseSetHorizon } from './rise-set-horizon.js';
 import { CONSTELLATION_GENITIVES, GREEK_LETTERS, STAR_CATALOG } from './star-catalog.js';
 import type {
   BodyName,
@@ -80,6 +79,7 @@ import type {
   QuarterEvent,
   QuarterName,
   RiseSetEvent,
+  RiseSetObserverInput,
   RiseSetSearch,
   SkyCondition,
   SkyPosition,
@@ -137,6 +137,7 @@ const MIN_HALF_DAY_MS = 11 * 3_600_000;
 
 /** The next rise, set, and culmination searched forward from one cursor. */
 interface Crossings {
+  aboveAtCulmination: boolean;
   /** The body is above the horizon at the cursor: the next set precedes the next rise. */
   alreadyUp: boolean;
   culmination: HourAngleEvent;
@@ -480,7 +481,7 @@ export class EphemerisService {
   /** Rise/set/transit cycles for a body or catalog star from `start` — the cycles alone. */
   riseSet(
     target: RiseSetTarget,
-    observer: ObserverInput,
+    observer: RiseSetObserverInput,
     start: Date,
     count: number,
     timezone?: string,
@@ -505,13 +506,15 @@ export class EphemerisService {
    */
   riseSetSearch(
     target: RiseSetTarget,
-    observer: ObserverInput,
+    observer: RiseSetObserverInput,
     start: Date,
     count: number,
     timezone?: string,
   ): RiseSetSearch {
     const obs = this.toObserver(observer);
     const engineBody = target.kind === 'body' ? BODY_ENUM[target.body] : target.star.slot;
+    const heightAboveHorizon = observer.heightAboveHorizon ?? 0;
+    const horizon = riseSetHorizon(engineBody, obs, heightAboveHorizon);
     const isSun = target.kind === 'body' && target.body === 'sun';
     /**
      * The next rise from a cursor, searched once per cursor: a Sun cycle that closes with a set
@@ -522,20 +525,18 @@ export class EphemerisService {
     const riseFrom = (cursor: Date): AstroTime | null => {
       const key = cursor.getTime();
       if (!rises.has(key)) {
-        rises.set(key, this.horizonCrossing(engineBody, obs, +1, cursor, RISE_SET_WINDOW_DAYS));
+        rises.set(key, horizon.crossing(+1, cursor, RISE_SET_WINDOW_DAYS));
       }
       return rises.get(key) ?? null;
     };
     const cycleAt = (
       cursor: Date,
-      crossings = this.crossingsFrom(engineBody, obs, cursor, riseFrom),
+      crossings = this.crossingsFrom(engineBody, obs, cursor, riseFrom, horizon),
     ) => this.dayCycle(engineBody, obs, cursor, crossings, isSun, riseFrom);
 
-    const opening = this.crossingsFrom(engineBody, obs, start, riseFrom);
+    const opening = this.crossingsFrom(engineBody, obs, start, riseFrom, horizon);
     const sunsetBefore =
-      isSun && !opening.alreadyUp
-        ? this.horizonCrossing(Body.Sun, obs, -1, start, -RISE_SET_WINDOW_DAYS)
-        : null;
+      isSun && !opening.alreadyUp ? horizon.crossing(-1, start, -RISE_SET_WINDOW_DAYS) : null;
 
     let cycle =
       (isSun ? this.restOfDarkDay(obs, start, opening, sunsetBefore) : undefined) ??
@@ -571,7 +572,11 @@ export class EphemerisService {
       };
       if (c.note) event.note = c.note;
       const nightEnd = nightEnds[i];
-      if (nightEnd) event.twilight = this.twilight(obs, c.nightFrom, nightEnd, timezone);
+      if (nightEnd) {
+        // At a dipped horizon, geometric twilight can begin before the Sun has set.
+        const nightStart = heightAboveHorizon > 0 && c.set ? c.set.date : c.nightFrom;
+        event.twilight = this.twilight(obs, nightStart, nightEnd, timezone);
+      }
       if (timezone) {
         if (c.rise) event.riseLocal = this.formatLocal(c.rise.date, timezone);
         if (c.set) event.setLocal = this.formatLocal(c.set.date, timezone);
@@ -592,7 +597,7 @@ export class EphemerisService {
      * An opener beginning before `start` already owns the night, including a rest-of-dark-day
      * opener, so it must not also appear here.
      */
-    if (isSun && this.horizonResidual(Body.Sun, obs, start) < 0 && opener.nightFrom > start) {
+    if (isSun && horizon.residual(start) < 0 && opener.nightFrom > start) {
       const noonBefore = SearchHourAngle(Body.Sun, obs, 0, start, -1).time.date;
       const anchor =
         sunsetBefore && sunsetBefore.date > noonBefore ? sunsetBefore.date : noonBefore;
@@ -607,9 +612,11 @@ export class EphemerisService {
     obs: Observer,
     cursor: Date,
     riseFrom: (cursor: Date) => AstroTime | null,
+    horizon: ReturnType<typeof riseSetHorizon>,
   ): Crossings {
     const rise = riseFrom(cursor);
-    const set = this.horizonCrossing(target, obs, -1, cursor, RISE_SET_WINDOW_DAYS);
+    const set = horizon.crossing(-1, cursor, RISE_SET_WINDOW_DAYS);
+    const culmination = SearchHourAngle(target, obs, 0, cursor, +1);
     return {
       rise,
       set,
@@ -623,93 +630,9 @@ export class EphemerisService {
        * drop tonight's set, which is the event a caller asking during the day most needs.
        */
       alreadyUp: set !== null && (rise === null || set.date < rise.date),
-      culmination: SearchHourAngle(target, obs, 0, cursor, +1),
+      culmination,
+      aboveAtCulmination: horizon.aboveAtCulmination(culmination),
     };
-  }
-
-  /**
-   * Certify the engine's upper-limb crossing before it participates in a cycle. A shallow
-   * quadratic estimate can have the wrong direction; retain ordinary estimates unchanged,
-   * and recover an invalid estimate with directed bisection in the original search window.
-   */
-  private horizonCrossing(
-    target: Body,
-    obs: Observer,
-    direction: 1 | -1,
-    start: Date,
-    limitDays: number,
-  ): AstroTime | null {
-    const candidate = SearchRiseSet(target, obs, direction, start, limitDays);
-    if (!candidate) return null;
-    const residual = (ms: number): number =>
-      direction * this.horizonResidual(target, obs, new Date(ms));
-    const estimate = candidate.date.getTime();
-    const end = start.getTime() + limitDays * 86_400_000;
-    const low = Math.min(start.getTime(), end);
-    const high = Math.max(start.getTime(), end);
-    if (
-      estimate >= low &&
-      estimate <= high &&
-      residual(estimate - 100) < 0 &&
-      residual(estimate + 100) >= 0
-    )
-      return candidate;
-
-    /**
-     * Envelope of the engine's body-specific altitude slope bounds, in degrees/ms.
-     * It bounds the round trip from either same-sign endpoint to a hidden short interval.
-     */
-    const latitude = (obs.latitude * Math.PI) / 180;
-    const slope =
-      (370 * Math.abs(Math.cos(latitude)) + 9 * Math.abs(Math.sin(latitude))) / 86_400_000;
-    const backwards = limitDays < 0;
-    const bracket = (a: number, b: number, fa: number, fb: number): AstroTime | null => {
-      if (fa < 0 && fb >= 0) {
-        while (b - a > 10) {
-          const middle = Math.floor((a + b) / 2);
-          const fm = residual(middle);
-          if (fm < 0) a = middle;
-          else b = middle;
-        }
-        return MakeTime(new Date((a + b) / 2));
-      }
-      if (b - a <= 50 || Math.min(Math.abs(fa), Math.abs(fb)) > (slope * (b - a)) / 2) return null;
-      const middle = Math.floor((a + b) / 2);
-      const fm = residual(middle);
-      return backwards
-        ? (bracket(middle, b, fm, fb) ?? bracket(a, middle, fa, fm))
-        : (bracket(a, middle, fa, fm) ?? bracket(middle, b, fm, fb));
-    };
-    let cursor = start.getTime();
-    let value = residual(cursor);
-    while (backwards ? cursor > end : cursor < end) {
-      const next = backwards
-        ? Math.max(end, cursor - 0.42 * 86_400_000)
-        : Math.min(end, cursor + 0.42 * 86_400_000);
-      const nextValue = residual(next);
-      const found = backwards
-        ? bracket(next, cursor, nextValue, value)
-        : bracket(cursor, next, value, nextValue);
-      if (found) return found;
-      cursor = next;
-      value = nextValue;
-    }
-    return null;
-  }
-
-  /** Apparent upper-limb height using SearchRiseSet's ground-level horizon convention. */
-  private horizonResidual(target: Body, obs: Observer, date: Date): number {
-    /**
-     * metersAboveGround defaults to zero: no horizon dip, even at a high ground elevation.
-     * Only Sun and Moon have a radius in the engine's rise/set model (constants in km).
-     */
-    const radiusAu = (target === Body.Sun ? 695700 : target === Body.Moon ? 1738.1 : 0) / KM_PER_AU;
-    const equator = Equator(target, date, obs, true, true);
-    return (
-      Horizon(date, obs, equator.ra, equator.dec).altitude +
-      (180 / Math.PI) * Math.asin(radiusAu / equator.dist) +
-      (34 / 60) * Atmosphere(obs.height).density
-    );
   }
 
   /**
@@ -740,10 +663,9 @@ export class EphemerisService {
         rise: null,
         set: null,
         transit: culmination,
-        note:
-          culmination.hor.altitude > 0
-            ? 'Circumpolar — never sets at this latitude/date.'
-            : 'Never rises above the horizon at this latitude/date.',
+        note: crossings.aboveAtCulmination
+          ? 'Circumpolar — never sets at this latitude/date.'
+          : 'Never rises above the horizon at this latitude/date.',
         nightFrom: noon.date,
         resume: pastMidnight,
       };
@@ -794,7 +716,7 @@ export class EphemerisService {
     sunsetBefore: AstroTime | null,
   ): DayCycle | undefined {
     const { alreadyUp, rise, culmination } = crossings;
-    if (alreadyUp || (rise === null && culmination.hor.altitude > 0)) return;
+    if (alreadyUp || (rise === null && crossings.aboveAtCulmination)) return;
     const midnight = SearchHourAngle(Body.Sun, obs, 12, start, +1).time;
     // A lower culmination before the next culmination means `start` is past this day's.
     if (midnight.date > culmination.time.date) return;
@@ -1434,7 +1356,7 @@ export class EphemerisService {
 
   // ---- list_visible --------------------------------------------------------
 
-  /** Iterate naked-eye bodies (+ optional catalog stars), filter above-horizon, rank. */
+  /** Filter naked-eye bodies and optional catalog stars by altitude, then rank them. */
   listVisible(
     observer: ObserverInput,
     date: Date,
@@ -1472,9 +1394,11 @@ export class EphemerisService {
       }
     }
 
-    // Rank brightest-and-highest first: sort by magnitude ascending (brighter = lower),
-    // breaking ties by altitude descending. Null magnitudes sort last.
+    // Bodies above the horizon come first. Within each group, rank by magnitude
+    // ascending and break ties by altitude descending. Null magnitudes sort last.
     candidates.sort((a, b) => {
+      if (a.horizontal.aboveHorizon !== b.horizontal.aboveHorizon)
+        return a.horizontal.aboveHorizon ? -1 : 1;
       const am = a.magnitude ?? 99;
       const bm = b.magnitude ?? 99;
       if (am !== bm) return am - bm;
@@ -1608,8 +1532,8 @@ function brightnessAdjective(mag: number | null): string {
 
 /**
  * Deterministic, server-computed visibility headline — real values only. The brightness
- * adjective describes a body against a dark sky, so a condition that hides the body replaces
- * it: daylight, or sitting within `GLARE_ELONGATION_DEG` of the Sun. A civil-twilight sky dims
+ * adjective describes a body against a dark sky. Horizon obstruction takes precedence over
+ * sky conditions. Above the horizon, daylight and solar glare can hide a body. Civil twilight dims
  * the view without hiding a bright body, so it follows the adjective as a caveat. The Sun is
  * exempt from all of it. The Moon and a negative-magnitude Venus are naked-eye objects in a
  * blue sky, so they skip the sky-condition caveats — but not glare, since beside the Sun's
@@ -1624,6 +1548,11 @@ function visibilityNote(pos: SkyPosition, sky: SkyCondition): string {
       ? `${Math.abs(alt).toFixed(0)}° below the ${octant} horizon`
       : `${alt.toFixed(0)}° above the ${octant} horizon`;
   const name = pos.body.charAt(0).toUpperCase() + pos.body.slice(1);
+  if (!pos.horizontal.aboveHorizon) {
+    const obstruction = alt === 0 ? 'at the horizon' : 'below the horizon';
+    const position = alt === 0 ? `at the ${octant} horizon` : altPhrase;
+    return `${name}, ${magPart}${position} — ${obstruction}, not visible`;
+  }
   const headline = `${name}, ${magPart}${altPhrase}`;
 
   const isSun = pos.body === 'sun';

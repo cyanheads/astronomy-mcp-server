@@ -2097,20 +2097,20 @@ describe('riseSet', () => {
       expect(dayOf(following?.twilight?.civil.duskUtc)).toBe('2026-12-11');
     });
 
-    it('reports every culmination once and every Sun night once across a polar year', () => {
-      const walks = [
-        { body: 'sun', site: TROMSO, start: '2026-07-01T09:00:00Z', count: 366 },
-        { body: 'sun', site: SVALBARD, start: '2026-01-01T18:00:00Z', count: 366 },
-        { body: 'moon', site: TROMSO, start: '2026-01-03T00:00:00Z', count: 200 },
-        {
-          body: 'moon',
-          site: { latitude: 64, longitude: 18.96, elevation: 0 },
-          start: '2026-01-03T00:00:00Z',
-          count: 200,
-        },
-        { body: 'venus', site: TROMSO, start: '2026-01-03T07:13:00Z', count: 366 },
-      ] as const;
-      for (const { body, site, start, count } of walks) {
+    it.each([
+      { body: 'sun', site: TROMSO, start: '2026-07-01T09:00:00Z', count: 366 },
+      { body: 'sun', site: SVALBARD, start: '2026-01-01T18:00:00Z', count: 366 },
+      { body: 'moon', site: TROMSO, start: '2026-01-03T00:00:00Z', count: 200 },
+      {
+        body: 'moon',
+        site: { latitude: 64, longitude: 18.96, elevation: 0 },
+        start: '2026-01-03T00:00:00Z',
+        count: 200,
+      },
+      { body: 'venus', site: TROMSO, start: '2026-01-03T07:13:00Z', count: 366 },
+    ] as const)(
+      'reports every culmination and Sun night once for $body at $site.latitude from $start',
+      ({ body, site, start, count }) => {
         const label = `${body} at ${site.latitude} from ${start}`;
         const cycles = svc.riseSet({ kind: 'body', body }, site, new Date(start), count);
         expect(cycles, label).toHaveLength(count);
@@ -2130,7 +2130,7 @@ describe('riseSet', () => {
           label,
         ).toEqual([]);
         expect(transits, label).toHaveLength(expected.length);
-        if (body !== 'sun') continue;
+        if (body !== 'sun') return;
         for (const [depth, altitude] of [
           ['civil', -6],
           ['nautical', -12],
@@ -2155,8 +2155,8 @@ describe('riseSet', () => {
             }
           }
         }
-      }
-    });
+      },
+    );
 
     it('serves a paged series across polar transitions exactly as one search does', () => {
       const walks = [
@@ -2349,6 +2349,55 @@ describe('resolveTime — zoneless timestamps resolve identically in every host 
   });
 });
 
+describe('rise/set horizon dip', () => {
+  const target = { kind: 'body', body: 'sun' } as const;
+  const site = {
+    latitude: 46.8523,
+    longitude: -121.7603,
+    elevation: 40_000,
+    heightAboveHorizon: 40_000,
+  };
+
+  it('keeps geometric twilight bounded to the shorter night', () => {
+    const search = svc.riseSetSearch(target, site, new Date('2026-11-21T20:00:00Z'), 2);
+    const night = search.events[0]!;
+    expect(night.setUtc).toBe('2026-11-22T01:09:30.706Z');
+    expect(search.events[1]?.riseUtc).toBe('2026-11-22T14:37:16.491Z');
+    expect(night.twilight?.civil).toEqual({ dawnUtc: null, duskUtc: null });
+    const observer = new Observer(site.latitude, site.longitude, site.elevation);
+    for (const [depth, altitude] of [
+      ['nautical', -12],
+      ['astronomical', -18],
+    ] as const) {
+      for (const stamp of [night.twilight?.[depth].duskUtc, night.twilight?.[depth].dawnUtc]) {
+        const date = new Date(stamp ?? '');
+        expect(date.getTime()).toBeGreaterThan(Date.parse(night.setUtc!));
+        expect(date.getTime()).toBeLessThan(Date.parse(search.events[1]!.riseUtc!));
+        const equator = Equator(Body.Sun, date, observer, true, true);
+        expect(Horizon(date, observer, equator.ra, equator.dec).altitude).toBeCloseTo(altitude, 4);
+      }
+    }
+    // Opening just after the dipped sunset must use that sunset as the backward-search anchor.
+    const resumed = svc.riseSetSearch(target, site, new Date('2026-11-22T01:10:00Z'), 1);
+    expect(resumed.nightInProgress?.civil).toEqual({ dawnUtc: null, duskUtc: null });
+    expect(resumed.nightInProgress?.nautical.duskUtc).toMatch(/^2026-11-22T01:37:45/);
+  });
+
+  it('recognizes continuous polar daylight above the lower horizon', () => {
+    const observer = { ...site, latitude: 90, longitude: 0 };
+    const search = svc.riseSetSearch(target, observer, new Date('2026-03-10T18:00:00Z'), 2);
+    expect(search.nightInProgress).toBeUndefined();
+    for (const cycle of search.events) {
+      expect(cycle).toMatchObject({
+        riseUtc: null,
+        setUtc: null,
+        note: 'Circumpolar — never sets at this latitude/date.',
+      });
+      expect(cycle.transitAltitudeDegrees).toBeLessThan(0);
+    }
+  });
+});
+
 describe('listVisible', () => {
   it('gates daytime: the Sun is up and the condition is daylight at Seattle noon', () => {
     const result = svc.listVisible(SEATTLE, new Date('2024-06-21T20:00:00Z'), {
@@ -2388,6 +2437,33 @@ describe('listVisible', () => {
     for (let i = 1; i < withMag.length; i++) {
       expect(withMag[i]!.magnitude!).toBeGreaterThanOrEqual(withMag[i - 1]!.magnitude!);
     }
+  });
+
+  it('prioritizes the horizon caveat over twilight, glare, and daylight exemptions', () => {
+    const time = new Date('2026-01-01T15:45:00Z');
+    const result = svc.listVisible(SEATTLE, time, { minAltitude: -90, includeStars: true });
+    expect(result.skyCondition).toBe('civil_twilight');
+    for (const body of ['sun', 'moon', 'venus', 'Sirius']) {
+      expect(
+        result.bodies.find((b) => b.body === body),
+        body,
+      ).toMatchObject({
+        horizontal: { aboveHorizon: false },
+        visibilityNote: expect.stringMatching(/ — below the horizon, not visible$/),
+      });
+    }
+    expect(result.bodies.find((b) => b.body === 'mercury')?.visibilityNote).toMatch(
+      /civil twilight, sky still bright; 12° from the Sun, lost in glare$/,
+    );
+    const venusAltitude = svc.position({ kind: 'body', body: 'venus' }, SEATTLE, time).horizontal
+      .altitudeDegrees;
+    const boundary = svc.listVisible(SEATTLE, time, {
+      minAltitude: venusAltitude,
+      includeStars: true,
+    });
+    expect(boundary.bodies.find((b) => b.body === 'venus')?.horizontal.altitudeDegrees).toBe(
+      venusAltitude,
+    );
   });
 
   it('excludes non-naked-eye bodies (Uranus, Neptune, Pluto) from the default list', () => {
