@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-11-27
+
+Model a lower horizon for rise and set, rank visible objects by horizon position, and choose how many JPL Horizons samples each page returns.
+
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-11-16
 
 Adds meteor-shower maxima to astronomy_find_events, rise/set/transit for catalog stars on astronomy_get_rise_set, observer-local eclipse contact times, and constellation, Sun elongation, and visibility on astronomy_get_ephemeris rows, which now label their RA/Dec as J2000.
