@@ -20,9 +20,6 @@ import { Constellation } from 'astronomy-engine';
 import type { ObserverInput } from '../ephemeris/types.js';
 import type { EphemerisPoint, EphemerisResult } from './types.js';
 
-/** Cap on inline ephemeris rows; beyond this the result truncates with disclosure. */
-const MAX_ROWS = 200;
-
 /**
  * Horizons' designation-miss signatures. A small-body index search that finds nothing
  * prints "No matches found."; one that finds several prints its "Matching small-bodies"
@@ -171,12 +168,14 @@ export class HorizonsService {
   /**
    * Fetch an OBSERVER ephemeris for a small body. When an observer is supplied the
    * coordinates are topocentric and alt/az is included; otherwise geocentric.
+   * Retains up to the tool's applied page limit and detects a row beyond it.
    */
   async ephemeris(
     designation: string,
     start: string,
     stop: string,
     step: string,
+    limit: number,
     ctx: Context,
     observer?: ObserverInput,
   ): Promise<EphemerisResult> {
@@ -223,7 +222,7 @@ export class HorizonsService {
       );
     }
 
-    return this.parse(designation, step, text, !!observer);
+    return this.parse(designation, step, text, !!observer, limit);
   }
 
   /** Build the Horizons GET URL with quoted, URL-encoded parameters. */
@@ -289,6 +288,7 @@ export class HorizonsService {
     step: string,
     text: string,
     hasObserver: boolean,
+    limit: number,
   ): EphemerisResult {
     const hasBlock = text.includes('$$SOE');
     if (!hasBlock && STEP_TOO_BIG.test(text)) {
@@ -337,14 +337,13 @@ export class HorizonsService {
       );
     }
 
-    const block = text.slice(soe + 5, eoe).trim();
-    const rows = block.split('\n').filter((line) => line.trim().length > 0);
-
+    const rows = text.slice(soe + 5, eoe).split('\n');
     const points: EphemerisPoint[] = [];
     let truncated = false;
     let dropped = 0;
     for (const row of rows) {
-      if (points.length >= MAX_ROWS) {
+      if (row.trim().length === 0) continue;
+      if (points.length >= limit) {
         truncated = true;
         break;
       }

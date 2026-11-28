@@ -1111,16 +1111,16 @@ describe('astronomy_get_ephemeris — the advertised resume instant continues th
 
 describe('astronomy_get_ephemeris — the request asks Horizons for one page', () => {
   /**
-   * STOP_TIME is the 201st instant of the series — one row past the page, which is what
+   * STOP_TIME is one instant past the applied page limit, which is what
    * marks the page truncated — or the requested stop when that comes first. Horizons
    * refuses a span projecting past its row ceiling outright, with no ephemeris block, so
    * the whole span is never requested.
    */
 
   /** Run one page of `433;` at `step` through `stop`, returning its surface and resume start. */
-  async function pageThrough(start: string, stop: string, step: string) {
+  async function pageThrough(start: string, stop: string, step: string, limit?: number) {
     const ctx = createMockContext({ errors: getEphemerisTool.errors });
-    const input = getEphemerisTool.input.parse({ designation: '433;', start, stop, step });
+    const input = getEphemerisTool.input.parse({ designation: '433;', start, stop, step, limit });
     const result = await getEphemerisTool.handler(input, ctx);
     const merged = mergedEphemerisOutput(result, ctx);
     return {
@@ -1129,6 +1129,204 @@ describe('astronomy_get_ephemeris — the request asks Horizons for one page', (
       resume: merged.truncated ? advertisedResumeInstant(merged.notice) : undefined,
     };
   }
+
+  const start = '2026-01-01T00:00:00.000Z';
+  const month = { designation: '433;', start, stop: '2026-01-30T23:00:00.000Z', step: '1h' };
+
+  it('keeps the default page and its continuation on both MCP surfaces', async () => {
+    const spy = stubHorizonsSeries();
+    const result = await runToolContract(getEphemerisTool, month);
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ shown: 200, cap: 200, truncated: true });
+    expect(sentStopTime(spy)).toBe('2026-01-09T08:00:00.000Z');
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('200 points');
+    expect(text).toContain('ending at 2026-01-09T07:00:00.000Z');
+    expect(text).toContain('start set to 2026-01-09T08:00:00.000Z');
+  });
+
+  it('returns the full hourly month when the caller raises the limit', async () => {
+    const spy = stubHorizonsSeries();
+    const result = await runToolContract(getEphemerisTool, { ...month, limit: 720 });
+    expect(result.isError).toBeFalsy();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(sentStopTime(spy)).toBe(month.stop);
+    expect(result.structuredContent).toMatchObject({ shown: 720, cap: 720, truncated: false });
+    expect(getEphemerisTool.output.parse(result.structuredContent).points).toHaveLength(720);
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('720 points');
+    expect(text).toContain(`${month.stop}: RA`);
+    expect(text).toContain('**cap:** 720');
+  });
+
+  it('treats an explicit limit of 200 as the default on both surfaces', async () => {
+    const spy = stubHorizonsSeries();
+    const implicit = await runToolContract(getEphemerisTool, month);
+    const explicit = await runToolContract(getEphemerisTool, { ...month, limit: 200 });
+    expect(explicit.isError).toBeFalsy();
+    expect(explicit.structuredContent).toEqual(implicit.structuredContent);
+    expect(explicit.content).toEqual(implicit.content);
+    expect(sentStopTime(spy, 1)).toBe(sentStopTime(spy));
+  });
+
+  it('follows the advertised continuation to the original default stop', async () => {
+    const spy = stubHorizonsSeries();
+    const output = getEphemerisTool.output.extend(getEphemerisTool.enrichment!);
+    const args = { designation: '433;', start, step: '12h', limit: 1 };
+    const midday = '2026-01-01T12:00:00.000Z';
+    const originalStop = '2026-01-02T00:00:00.000Z';
+    const first = await runToolContract(getEphemerisTool, args);
+    expect(
+      getEphemerisTool.output.parse(first.structuredContent).points.map((p) => p.time_utc),
+    ).toEqual([start]);
+    expect(first.structuredContent).toMatchObject({ shown: 1, cap: 1, truncated: true });
+    expect(sentStopTime(spy)).toBe(midday);
+    const firstNotice = String(output.parse(first.structuredContent).notice);
+    const resumeStart = advertisedResumeInstant(firstNotice);
+    const resumeStop = /stop set to (\S+)/.exec(firstNotice)?.[1];
+    expect(resumeStart).toBe(midday);
+    expect(resumeStop).toBe(originalStop);
+    expect(JSON.stringify(first.content)).toContain(firstNotice);
+
+    const second = await runToolContract(getEphemerisTool, {
+      ...args,
+      start: resumeStart,
+      stop: resumeStop,
+    });
+    expect(
+      getEphemerisTool.output.parse(second.structuredContent).points.map((p) => p.time_utc),
+    ).toEqual([midday]);
+    expect(second.structuredContent).toMatchObject({ shown: 1, cap: 1, truncated: true });
+    expect(sentStopTime(spy, 1)).toBe(originalStop);
+    const secondNotice = String(output.parse(second.structuredContent).notice);
+    expect(advertisedResumeInstant(secondNotice)).toBe(originalStop);
+    expect(secondNotice).not.toContain('stop set to');
+    expect(JSON.stringify(second.content)).toContain(secondNotice);
+
+    const final = await runToolContract(getEphemerisTool, {
+      ...args,
+      start: advertisedResumeInstant(secondNotice),
+      stop: resumeStop,
+    });
+    expect(
+      getEphemerisTool.output.parse(final.structuredContent).points.map((p) => p.time_utc),
+    ).toEqual([originalStop]);
+    expect(final.structuredContent).toMatchObject({ shown: 1, cap: 1, truncated: false });
+    expect(output.parse(final.structuredContent).notice).toBeUndefined();
+    expect(JSON.stringify(final.content)).toContain(`${originalStop}: RA`);
+    expect(sentStopTime(spy, 2)).toBe('2026-01-02T00:00:00.001Z');
+    expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([0, -1, 1.5])(
+    'rejects an invalid limit %j without contacting Horizons',
+    async (limit) => {
+      const spy = stubHorizonsSeries();
+      const result = await runToolContract(getEphemerisTool, { ...month, limit });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'invalid_arguments',
+            recovery: { hint: expect.stringContaining('limit') },
+          },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain('(reason invalid_arguments)');
+      expect(spy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a string limit at the input schema', () => {
+    expect(getEphemerisTool.input.safeParse({ ...month, limit: '720' }).success).toBe(false);
+  });
+
+  it('clamps above the maximum even when requesting a single instant', async () => {
+    stubHorizonsSeries();
+    const result = await runToolContract(getEphemerisTool, { ...month, stop: start, limit: 90001 });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      shown: 1,
+      cap: 90_000,
+      truncated: false,
+      notice: expect.stringContaining('90001'),
+    });
+    expect(JSON.stringify(result.content)).toContain('90000');
+  });
+
+  it('bounds a long request below the Horizons ceiling and combines all page notices', async () => {
+    const spy = stubHorizonsSeries({ dropRowAt: 50 });
+    const page = await pageThrough(start, '2027-01-01T00:00:00Z', '1m', 90001);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(sentStopTime(spy)).toBe('2026-03-04T12:00:00.000Z');
+    expect(page.merged).toMatchObject({ shown: 90000, cap: 90000, dropped: 1, truncated: true });
+    expect(page.resume).toBe('2026-03-04T12:01:00.000Z');
+    expect(page.merged.notice).toContain('90001');
+    expect(page.merged.notice).toContain('Dropped 1 of the rows');
+  });
+
+  const nextHour = '2026-01-01T01:00:00.000Z';
+
+  it.each([
+    ['2026-01-01T00:30:00.000Z', '2026-01-01T00:30:00.000Z', false],
+    [nextHour, nextHour, true],
+    ['2026-01-01T01:30:00.000Z', nextHour, true],
+  ])('paginates one row at a time through %s', async (stop, pageStop, continues) => {
+    const spy = stubHorizonsSeries({ appendStopRow: stop === nextHour });
+    const first = await pageThrough(start, stop, '1h', 1);
+    expect(first.times).toEqual([start]);
+    expect(first.merged).toMatchObject({ cap: 1, shown: 1, truncated: continues });
+    expect(sentStopTime(spy)).toBe(pageStop);
+    if (continues) {
+      expect(first.resume).toBe(nextHour);
+      const second = await pageThrough(String(first.resume), stop, '1h', 1);
+      expect(second.times).toEqual([nextHour]);
+      expect(second.merged).toMatchObject({ shown: 1, cap: 1, truncated: false });
+    }
+  });
+
+  it.each([
+    ['5mo', ['2026-01-31', '2026-07-31', '2026-12-31', '2027-05-31', '2027-10-31']],
+    ['3y', ['2024-02-29', '2028-02-29', '2032-02-29', '2036-02-29', '2040-02-29']],
+  ] as const)('preserves the %s grid across three two-row pages', async (step, dates) => {
+    const spy = stubHorizonsSeries();
+    const times = dates.map((date) => `${date}T00:00:00.000Z`);
+    const stop = times[4]!;
+    const first = await pageThrough(times[0]!, stop, step, 2);
+    const second = await pageThrough(String(first.resume), stop, step, 2);
+    const third = await pageThrough(String(second.resume), stop, step, 2);
+    expect(sentStopTime(spy, 0)).toBe(times[2]);
+    expect(sentStopTime(spy, 1)).toBe(stop);
+    expect(first.merged.truncated).toBe(true);
+    expect(second.merged.truncated).toBe(true);
+    expect(third.merged.truncated).toBe(false);
+    expect([...first.times, ...second.times, ...third.times]).toEqual(times);
+  });
+
+  it('rejects a continuation past the original stop before contacting Horizons', async () => {
+    const spy = stubHorizonsSeries();
+    const result = await runToolContract(getEphemerisTool, {
+      ...month,
+      start: '2026-02-01T00:00:00Z',
+      limit: 1,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_time_range' } },
+    });
+    expect(JSON.stringify(result.content)).toContain('Pass a stop at or after start');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('discloses when the requested page has no usable upstream rows', async () => {
+    stubFetch(horizonsGeocentric([]));
+    const result = await runToolContract(getEphemerisTool, { ...month, limit: 1 });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'horizons_unavailable' } },
+    });
+    expect(JSON.stringify(result.content)).toContain('no usable rows');
+  });
 
   it.each([
     // A year of one-minute rows: past Horizons' row ceiling if requested whole.
@@ -1863,7 +2061,7 @@ async function serviceRejection(body: string) {
   const svc = new HorizonsService('https://example.test/horizons', 5000);
   const ctx = createMockContext({ errors: getEphemerisTool.errors });
   return captureRejected(() =>
-    svc.ephemeris('499', '9990-01-01T00:00:00.000Z', '9990-01-02T00:00:00.000Z', '1d', ctx),
+    svc.ephemeris('499', '9990-01-01T00:00:00.000Z', '9990-01-02T00:00:00.000Z', '1d', 200, ctx),
   );
 }
 

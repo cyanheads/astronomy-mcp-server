@@ -13,8 +13,10 @@ import { num, sig } from '@/mcp-server/tools/format-numbers.js';
 import { parseIsoInstant } from '@/services/ephemeris/iso-time.js';
 import { getHorizonsService } from '@/services/horizons/horizons-service.js';
 
-/** Inline ephemeris-row cap disclosed via enrichment — mirrors HorizonsService MAX_ROWS. */
-const INLINE_ROW_CAP = 200;
+const DEFAULT_PAGE_LIMIT = 200;
+
+/** Leaves room for the lookahead row below Horizons' observed 90,024-row ceiling. */
+const MAX_PAGE_LIMIT = 90_000;
 
 /**
  * The calendar years JPL Horizons reads from the ISO 8601 date this tool sends, measured
@@ -111,8 +113,8 @@ function nextStepInstant(instant: string, step: ParsedStep): string | undefined 
 }
 
 /**
- * The STOP_TIME to send for one page: the series' 201st instant — one row past the inline
- * cap — when that comes before the requested stop, otherwise the requested stop.
+ * The STOP_TIME to send for one page: one sample past the applied limit when that
+ * comes before the requested stop, otherwise the requested stop.
  *
  * Horizons prints every row through STOP_TIME and refuses outright, with no ephemeris
  * block, a span projecting past its undocumented output-line ceiling (90,024 rows when
@@ -125,10 +127,18 @@ function pageStop(
   start: string,
   stop: string,
   step: ParsedStep,
+  limit: number,
 ): { stop: string; bounded: boolean } {
-  const stopMs = new Date(stop).getTime();
+  const stopMs = Date.parse(stop);
+  if (step.unit === 'm' || step.unit === 'h' || step.unit === 'd') {
+    const lookaheadMs = Date.parse(start) + limit * step.count * FIXED_STEP_MS[step.unit];
+    return lookaheadMs < stopMs
+      ? { stop: new Date(lookaheadMs).toISOString(), bounded: true }
+      : { stop, bounded: false };
+  }
+
   let instant: string | undefined = start;
-  for (let row = 1; row <= INLINE_ROW_CAP; row++) {
+  for (let row = 1; row <= limit; row++) {
     instant = nextStepInstant(instant, step);
     if (instant === undefined || new Date(instant).getTime() >= stopMs) {
       return { stop, bounded: false };
@@ -210,8 +220,7 @@ export type EphemerisOutputType = z.infer<typeof EphemerisOutput>;
 
 export const getEphemerisTool = tool('astronomy_get_ephemeris', {
   title: 'astronomy-mcp-server: get small-body ephemeris',
-  description:
-    'Fetch a time-series ephemeris for a small body (asteroid or comet) or spacecraft from JPL Horizons — RA/Dec, distance, apparent magnitude, the constellation, and the angle from the Sun with its morning or evening side over a span, optionally with observer-relative altitude/azimuth. RA/Dec are astrometric ICRF (J2000), the frame of modern star charts, so they differ from the apparent of-date values astronomy_get_sky_position returns by precession, nutation, and aberration — a gap that grows with distance from the year 2000. This covers objects the in-process major-body set cannot. The designation is passed to Horizons verbatim, so it must be in a form Horizons resolves to a single record: a numbered asteroid takes a trailing-semicolon record lookup (e.g. "433;" for Eros, "1;" for Ceres), and a periodic comet takes the DES + closest-apparition form (e.g. "DES=1P;CAP" for Halley). Spacecraft take their negative SPK-ID. Anything else goes through the Horizons name search: a bare name matching nothing (e.g. "433 Eros") or several records (e.g. "1P/Halley") is rejected, but one matching a single object succeeds even when that object is not the one meant — "Eros" resolves to Kerberos, a moon of Pluto — so compare `target_name`, the object Horizons resolved, with the one intended. A major-body name matching several bodies (e.g. "Mars") is rejected with the ID number of each body it matched — pass one, such as "499" for the planet. `start` and `stop` are ISO 8601 UTC dates in the Gregorian calendar, extended before 1582, in years 0100 through 9999; `stop` must not be before `start`, and a `stop` equal to `start` returns the single row at that instant. `step` is a count plus a unit of m, h, d, mo, or y, such as "1d", "1h", or "10m". Supplying observer latitude/longitude yields topocentric coordinates and adds alt/az — supply both or neither. This is a gated, network-backed extension (JPL Horizons is keyless but rate-limited and best-effort); large spans truncate inline at 200 rows, and the truncation notice names the exact `start` to resume from — one step past the last row returned, because Horizons includes the start instant in its output — so re-calling from there continues the series without repeating a sample. Splitting the range into smaller adjacent spans works too; keep the same step either way so no sample is lost.',
+  description: `Fetch a time-series ephemeris for a small body (asteroid or comet) or spacecraft from JPL Horizons — RA/Dec, distance, apparent magnitude, the constellation, and the angle from the Sun with its morning or evening side over a span, optionally with observer-relative altitude/azimuth. RA/Dec are astrometric ICRF (J2000), the frame of modern star charts, so they differ from the apparent of-date values astronomy_get_sky_position returns by precession, nutation, and aberration — a gap that grows with distance from the year 2000. This covers objects the in-process major-body set cannot. The designation is passed to Horizons verbatim, so it must be in a form Horizons resolves to a single record: a numbered asteroid takes a trailing-semicolon record lookup (e.g. "433;" for Eros, "1;" for Ceres), and a periodic comet takes the DES + closest-apparition form (e.g. "DES=1P;CAP" for Halley). Spacecraft take their negative SPK-ID. Anything else goes through the Horizons name search: a bare name matching nothing (e.g. "433 Eros") or several records (e.g. "1P/Halley") is rejected, but one matching a single object succeeds even when that object is not the one meant — "Eros" resolves to Kerberos, a moon of Pluto — so compare \`target_name\`, the object Horizons resolved, with the one intended. A major-body name matching several bodies (e.g. "Mars") is rejected with the ID number of each body it matched — pass one, such as "499" for the planet. \`start\` and \`stop\` are ISO 8601 UTC dates in the Gregorian calendar, extended before 1582, in years 0100 through 9999; \`stop\` must not be before \`start\`, and a \`stop\` equal to \`start\` returns the single row at that instant. \`step\` is a count plus a unit of m, h, d, mo, or y, such as "1d", "1h", or "10m". Supplying observer latitude/longitude yields topocentric coordinates and adds alt/az — supply both or neither. This is a gated, network-backed extension (JPL Horizons is keyless but rate-limited and best-effort). Each page defaults to ${DEFAULT_PAGE_LIMIT} rows. Set \`limit\` to choose the page size, up to ${MAX_PAGE_LIMIT}. When the span continues, the notice names the exact \`start\` for the next page and supplies the original stop if it was defaulted. Horizons includes the start instant, so using the notice avoids repeating a sample. Splitting the range into smaller adjacent spans works too; keep the same step either way so no sample is lost.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     designation: z
@@ -260,16 +269,24 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
       .describe(
         'Step size as a positive count up to 2147483647 plus a unit of m (minutes), h (hours), d (days), mo (months), or y (years), e.g. "10m", "1h", "1d". Default "1h".',
       ),
+    limit: z
+      .number()
+      .int()
+      .positive()
+      .default(DEFAULT_PAGE_LIMIT)
+      .describe(
+        `Rows per page. Defaults to ${DEFAULT_PAGE_LIMIT}. Values above ${MAX_PAGE_LIMIT} are clamped with a notice.`,
+      ),
   }),
   output: EphemerisOutput,
   enrichment: {
     truncated: z
       .boolean()
       .describe(
-        'True when the requested span continues past the returned rows; the notice names the start to resume from.',
+        'True when the requested span continues past the returned rows. The notice gives the resume start and any defaulted stop.',
       ),
     shown: z.number().describe('Number of ephemeris rows returned.'),
-    cap: z.number().describe('The inline row cap that was applied.'),
+    cap: z.number().describe('The applied rows-per-page limit after defaulting or clamping.'),
     dropped: z
       .number()
       .optional()
@@ -280,7 +297,7 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
       .string()
       .optional()
       .describe(
-        'Caveats on the returned series — how to retrieve rows omitted by the cap, and whether any rows were dropped. Absent when the whole span came back intact.',
+        'Reports a clamped limit, how to retrieve remaining samples, and any rows dropped during parsing when applicable.',
       ),
   },
   errors: [
@@ -438,9 +455,8 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
       throw ctx.fail('invalid_time_range', `stop "${stop}" is before start "${start}".`);
     }
     /**
-     * A stop equal to start asks for the single row at that instant — the continuation a
-     * span of exactly 201 rows advertises, whose last row sits on its stop. Horizons refuses
-     * START_TIME equal to STOP_TIME ("Bad dates"), so the request closes one millisecond
+     * A stop equal to start asks for one row, as when the only remaining sample is at stop.
+     * Horizons refuses equal START_TIME and STOP_TIME, so the request closes one millisecond
      * later, a window holding the start row and no other. The last millisecond of 9999 has
      * no readable instant after it.
      */
@@ -515,14 +531,16 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
         ? { latitude: input.latitude, longitude: input.longitude, elevation: input.elevation }
         : undefined;
 
+    const limit = Math.min(input.limit, MAX_PAGE_LIMIT);
     const page = singleInstant
       ? { stop: closingStop.toISOString(), bounded: false }
-      : pageStop(start, stop, step);
+      : pageStop(start, stop, step, limit);
     const result = await svc.ephemeris(
       input.designation,
       start,
       page.stop,
       input.step,
+      limit,
       ctx,
       observer,
     );
@@ -541,15 +559,17 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
      * The service marks a page truncated when it sees a row past the cap. Under a bounded
      * stop that row is the last one requested, so a dropped row leaves the cap unreached
      * with nothing after it — yet the series still continues whenever one step past the
-     * last point lies inside the requested span.
+     * last point lies inside the requested span. A closing row in the 1 ms window of a
+     * single-instant call is outside the requested span and never signals a continuation.
      */
     const endsAt = points.at(-1)?.timeUtc;
     const nextRow = endsAt === undefined ? undefined : nextStepInstant(endsAt, step);
     const truncated =
-      result.truncated ||
-      (page.bounded &&
-        nextRow !== undefined &&
-        new Date(nextRow).getTime() <= stopInstant.getTime());
+      !singleInstant &&
+      (result.truncated ||
+        (page.bounded &&
+          nextRow !== undefined &&
+          new Date(nextRow).getTime() <= stopInstant.getTime()));
     /**
      * Every advertised continuation has to be a call that succeeds, so a page that ends
      * inside the span never resumes past its stop. One step past the last row computes
@@ -566,27 +586,27 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
 
     /**
      * `truncated`/`shown`/`cap` are required, so every call populates them or the
-     * effective-output parse fails; INLINE_ROW_CAP mirrors the service's MAX_ROWS.
+     * effective-output parse fails.
      * `dropped` rides along only when a row was discarded, which takes a response
      * whose layout disagrees with the one the parse expects — Horizons pads a
      * quantity it cannot supply with "n.a." rather than shortening the row — so a
      * `0` on every healthy call would be noise on the advertised surface.
      *
-     * Both caveats land in `notice`, which is last-wins across enrichment writers, so
-     * they are joined and written once. Two writers would leave the later one erasing
-     * the earlier.
+     * Join the caveats in one notice because enrichment writers replace earlier values.
      */
     const caveats: string[] = [];
+    if (input.limit > limit) {
+      caveats.push(`Requested limit ${input.limit} exceeds the maximum; applied limit ${limit}.`);
+    }
     if (truncated) {
       /**
-       * A truncated result is a full page, so its last row is where the returned series
-       * ends. Horizons' START_TIME is inclusive of the first output row, so a caller who
-       * resumes at that last row gets it back a second time and double-counts it when
-       * the pages are concatenated. Advertise the instant one step past it instead, so
-       * the continuation picks up the next sample of the same series.
+       * Horizons includes START_TIME. Advance the resume instant so adjacent pages
+       * never repeat the last returned sample, even when a dropped row shortens a page.
        */
+      // Otherwise the next call would compute a new 24-hour span from its new start.
+      const resumeStop = input.stop === undefined ? ` and stop set to ${stop}` : '';
       caveats.push(
-        `Capped at ${INLINE_ROW_CAP} rows${endsAt ? `, ending at ${endsAt}` : ''}. To retrieve the omitted samples, re-call with start set to ${resumeFrom ?? 'one step past that instant'} — Horizons includes the start instant in its output, so resuming at the last row returned repeats it — or split the requested range into smaller adjacent spans; keep the same step either way and repeat until truncated is false. Widening the step is not equivalent — it discards samples the original range asked for.`,
+        `Capped at ${limit} rows${endsAt ? `, ending at ${endsAt}` : ''}. To retrieve the omitted samples, re-call with start set to ${resumeFrom ?? 'one step past that instant'}${resumeStop} — Horizons includes the start instant in its output, so resuming at the last row returned repeats it — or split the requested range into smaller adjacent spans; keep the same step either way and repeat until truncated is false. Widening the step is not equivalent — it discards samples the original range asked for.`,
       );
     }
     if (result.dropped > 0) {
@@ -597,7 +617,7 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
     ctx.enrich({
       truncated,
       shown: points.length,
-      cap: INLINE_ROW_CAP,
+      cap: limit,
       ...(result.dropped > 0 ? { dropped: result.dropped } : {}),
     });
     if (caveats.length > 0) ctx.enrich.notice(caveats.join(' '));
