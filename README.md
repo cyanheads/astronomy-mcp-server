@@ -39,7 +39,7 @@ Observational astronomy for any place and time: sky positions, rise/set and twil
 | `astronomy_get_rise_set` | Rise, set, and transit times for a body or named star, plus civil, nautical, and astronomical twilight for the Sun |
 | `astronomy_get_moon_phase` | Illuminated fraction, phase name, synodic age, and the next four quarter phases |
 | `astronomy_find_events` | Next eclipses, equinoxes, solstices, moon quarters, oppositions, conjunctions, greatest elongations, apsides, or meteor-shower maxima |
-| `astronomy_list_visible` | What's up now: naked-eye bodies (and optional bright stars) above the horizon, ranked, with a sky-condition gate |
+| `astronomy_list_visible` | Naked-eye bodies and optional bright stars meeting the altitude filter, with above-horizon bodies listed first and visibility notes for each |
 | `astronomy_get_ephemeris` | Small-body or spacecraft ephemeris from JPL Horizons (opt-in) |
 | `astronomy_get_satellite_passes` | Visible satellite passes from a CelesTrak element set propagated with SGP4 (opt-in) |
 
@@ -81,6 +81,7 @@ Design reference: [`docs/design.md`](./docs/design.md).
 
 - One `body` or `star` searched forward from `start` (default now) for the next `count` cycles, default 1; 31 are served per call, and a `count` up to 366 returns the first 31 with a notice naming the `start` and `count` that continue the series
 - `star` takes the same catalog names as `astronomy_get_sky_position` and wins over `body`; `body` echoes the catalog name (`Sirius` for `α CMa`), a miss fails as `star_not_found`, and a star gets no twilight
+- Set `elevation` to the observer’s altitude above sea level. At a summit or overlook, `height_above_horizon` gives the vertical distance in meters to the terrain or water forming the horizon (default 0). A lower horizon advances rise and delays set. Twilight uses its usual solar angles.
 - Each cycle carries `rise_utc`, `set_utc`, `transit_utc`, and `transit_altitude_degrees`; a circumpolar or never-rising body or star gets `null` rise/set and a `note` instead of an error
 - For `body: "sun"`, `twilight` holds civil, nautical, and astronomical dusk/dawn pairs for the night after each cycle's day. When the first day begins after `start`, `night_in_progress` holds the preceding night, including polar nights without a sunset; the first cycle otherwise carries its own night. Each pair stays within that night, and times before `start` remain included
 
@@ -108,7 +109,7 @@ Design reference: [`docs/design.md`](./docs/design.md).
 ### `astronomy_list_visible` <sub>tool</sub>
 
 - Observer coordinates and one evaluation instant, `time` (default now, not a window); `min_altitude` (default 0) and `include_stars` (default false) shape the list
-- Returns `sky_condition` (`daylight`, `civil_twilight`, `nautical_twilight`, `astronomical_twilight`, `dark`), `sun_altitude_degrees`, and `bodies` ranked brightest-and-highest first, each with a `visibility_note` that says when daylight, civil twilight, or Sun glare within 15° hides or dims it
+- Returns `sky_condition` (`daylight`, `civil_twilight`, `nautical_twilight`, `astronomical_twilight`, `dark`), `sun_altitude_degrees`, and `bodies`. A negative `min_altitude` includes objects below the horizon. Objects above it rank first, with each group ordered by brightness and then altitude. Each `visibility_note` accounts for the horizon, daylight, civil twilight, and glare within 15° of the Sun
 
 ---
 
@@ -116,7 +117,7 @@ Design reference: [`docs/design.md`](./docs/design.md).
 
 - `designation` is passed to Horizons verbatim (`"433;"` for a numbered asteroid, `"DES=1P;CAP"` for a periodic comet, a negative SPK-ID for a spacecraft); `start` defaults to now, `stop` to 24 h later, and `step` to `"1h"` (a count plus `m`, `h`, `d`, `mo`, or `y`); `latitude` and `longitude` together add alt/az
 - Each row carries `ra_hours`/`dec_degrees` as astrometric ICRF (J2000), not the apparent of-date values `astronomy_get_sky_position` returns, plus `distance_au`, `magnitude`, `constellation`, `sun_elongation_degrees`, and `visibility` (`morning`, `evening`, or null); with an observer, the elongation is measured from that place
-- Up to 200 rows per call; when `truncated` is true the notice names the `start` to resume from. `target_name` is the object Horizons resolved
+- `limit` sets the rows per page (default 200). Requests above 90,000 use 90,000 and report the adjustment. When `truncated` is true, use the notice’s next `start` and keep the original `stop` and `step`. If you omitted `stop`, the notice supplies its resolved value. `target_name` identifies the object Horizons resolved
 - Fails as `ambiguous_designation`, `observer_is_target`, `body_not_found`, `invalid_step`, `invalid_elevation`, `time_out_of_range`, or `request_rejected`, each naming the input to correct
 - Registered only when `ASTRONOMY_ENABLE_HORIZONS=true`
 

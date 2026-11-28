@@ -18,11 +18,11 @@ idea sketch — not renamed, added, or dropped.
 | Tool | Summary | readOnlyHint | openWorldHint | Key inputs | Output shape |
 |---|---|---|---|---|---|
 | `astronomy_get_sky_position` | Apparent position of one body for an observer + time: equatorial (RA/Dec), horizontal (alt/az), ecliptic lon/lat, distance, magnitude, angular diameter, phase angle/fraction, angular distance from the Sun, constellation. For a solar-system body it also carries that body card (type, mean radius, naked-eye) inline, so a resource-less client reaches it without a second surface; absent for a catalog star. The atomic "where is X right now." Topocentric by default. | `true` | `false` | `body` or `star`, `latitude`, `longitude`, `elevation?`, `time?`, `timezone?` | single position record |
-| `astronomy_get_rise_set` | Rise, set, and culmination (transit) times for a body or catalog star at a location/date, plus max altitude at transit. A non-blank `star` takes precedence over `body`, resolves as on `astronomy_get_sky_position`, and is echoed as its catalog name. For the Sun, also the three twilight pairs (civil/nautical/astronomical), each a dusk and the following dawn. Searches forward from `start`; returns the next `count` cycles (default 1; 31 per call, `count` up to 366 returns the first 31 with a notice naming the `start` that continues). A body already above the horizon at `start` yields a partial first cycle (null `rise`, the imminent `set`) rather than a set paired with the following day's rise. When the Sun is down and the first cycle's day begins after `start`, `night_in_progress` carries the preceding night, including polar nights without a sunset. | `true` | `false` | `body` or `star`, `latitude`, `longitude`, `elevation?`, `start?`, `count?`, `timezone?` | array of rise/set/transit events + `night_in_progress?` |
+| `astronomy_get_rise_set` | Rise, set, and culmination (transit) times for a body or catalog star at a location/date, plus max altitude at transit. A non-blank `star` takes precedence over `body`, resolves as on `astronomy_get_sky_position`, and is echoed as its catalog name. For the Sun, also the three twilight pairs (civil/nautical/astronomical), each a dusk and the following dawn. Searches forward from `start`; returns the next `count` cycles (default 1; 31 per call, `count` up to 366 returns the first 31 with a notice naming the `start` that continues). A body already above the horizon at `start` yields a partial first cycle (null `rise`, the imminent `set`) rather than a set paired with the following day's rise. When the Sun is down and the first cycle's day begins after `start`, `night_in_progress` carries the preceding night, including polar nights without a sunset. | `true` | `false` | `body` or `star`, `latitude`, `longitude`, `elevation?`, `height_above_horizon?`, `start?`, `count?`, `timezone?` | array of rise/set/transit events + `night_in_progress?` |
 | `astronomy_get_moon_phase` | Moon phase for a date: illuminated fraction, phase name, age (days since new), phase longitude (Moon–Sun ecliptic-longitude difference), and the next four quarter phases (new/first/full/last) with timestamps. | `true` | `false` | `time?`, `timezone?` | phase record + next 4 quarters |
 | `astronomy_find_events` | Search upcoming sky events from a start time, consolidated by an `event` enum. Both eclipse classes take an optional observer: solar eclipses are global without one (peak location for total/annular) and local with one; lunar contact times are geocentric, and an observer adds local visibility + the Moon's altitude at each contact. With a `timezone`, an eclipse also carries its contacts on the local clock (`contacts_local`). `meteor_shower` returns the maxima of nine major annual showers from a table bundled from the IMO 2026 Meteor Shower Calendar (ZHR, J2000 radiant, activity dates, the Moon's geocentric illuminated fraction), `shower` narrows it to one by IMO code or name, and an observer adds the radiant's and the Sun's altitude at the maximum. The rest are geocentric. Returns the next `count` occurrences (default 1; 20 per call, `count` up to 200 returns the first 20 with a notice naming the `start` that continues), stopping at the end of 2100. `body` is required for `opposition`, `conjunction`, `max_elongation`, and `perigee_apogee`; a `conjunction` with `body` alone is that planet's conjunction with the Sun, and `body2` makes it a two-body conjunction (the Moon or a planet) with `separation_degrees`. | `true` | `false` | `event`, `start?`, `count?`, `body?`, `body2?`, `shower?`, `latitude?`, `longitude?`, `elevation?`, `timezone?` | array of event records |
-| `astronomy_list_visible` | Workflow flagship. For a location + instant, iterate every naked-eye body (sun, moon, planets; optional bundled bright stars), compute alt/az, filter to above-horizon, return a ranked "what's up" list with a visibility note and each body's angular distance from the Sun. Sun-altitude gate flags daylight/twilight/dark, and the note says when daylight, civil twilight, or the Sun's glare hides or dims a body. `time` is a single evaluation instant, not a window — for "tonight" pick a time after astronomical dusk. | `true` | `false` | `latitude`, `longitude`, `elevation?`, `time?`, `timezone?`, `min_altitude?`, `include_stars?` | ranked visible-body list + sky condition |
-| `astronomy_get_ephemeris` | *(extension, gated)* Ephemeris for a small body (asteroid/comet) or spacecraft via JPL Horizons. The designation is passed to Horizons verbatim and must resolve to one record: numbered asteroid as `433;` (trailing semicolon), periodic comet as `DES=1P;CAP` (DES + closest-apparition), spacecraft as a negative SPK-ID — a bare name goes through the Horizons name search, which rejects one matching nothing (`433 Eros`) or several records (`1P/Halley`) but accepts one matching a single object even when it is the wrong one (`Eros` → Kerberos), so the output carries `target_name`, the object Horizons resolved. A name matching several major bodies (`Mars`) is rejected with each candidate's ID number, Earth is rejected as the observer's own body, a name containing an apostrophe is rejected because the Horizons search cannot match it, and one containing a character outside printable ASCII because Horizons refuses it (`Šteins` resolves as `2867;`). RA/Dec, distance, magnitude, constellation, and Sun elongation with its morning/evening side (Horizons quantity 23, S-O-T) over a time span; RA/Dec are astrometric ICRF (J2000), Horizons quantity 1, not the apparent of-date values `astronomy_get_sky_position` returns, and the constellation is computed from them in-process. Covers what the major-body set can't. `start`/`stop` are ISO 8601 (UTC, or with a `Z`/numeric offset) in years 0100 through 9999, Gregorian (extended before 1582), and reach Horizons as the resolved UTC instant, fractional seconds kept; `stop` equal to `start` returns one row. `step` is a positive count plus `m`, `h`, `d`, `mo`, or `y` (e.g. `"1d"`, `"1h"`, `"10m"`, `"3mo"`). One page of at most 200 rows is returned per call, with a resume `start` when the span continues. | `true` | `true` | `designation`, `latitude?`, `longitude?`, `elevation?`, `start?`, `stop?`, `step?` | time-series of positions |
+| `astronomy_list_visible` | Workflow flagship. For a location + instant, iterate every naked-eye body (sun, moon, planets; optional bundled bright stars), compute alt/az, filter to `altitude >= min_altitude`, return a ranked "what's up" list with a visibility note and each body's angular distance from the Sun. Above-horizon objects rank first. Each note accounts for the horizon, daylight, civil twilight, and the Sun's glare. `time` is a single evaluation instant, not a window — for "tonight" pick a time after astronomical dusk. | `true` | `false` | `latitude`, `longitude`, `elevation?`, `time?`, `timezone?`, `min_altitude?`, `include_stars?` | ranked visible-body list + sky condition |
+| `astronomy_get_ephemeris` | *(extension, gated)* Ephemeris for a small body (asteroid/comet) or spacecraft via JPL Horizons. The designation is passed to Horizons verbatim and must resolve to one record: numbered asteroid as `433;` (trailing semicolon), periodic comet as `DES=1P;CAP` (DES + closest-apparition), spacecraft as a negative SPK-ID — a bare name goes through the Horizons name search, which rejects one matching nothing (`433 Eros`) or several records (`1P/Halley`) but accepts one matching a single object even when it is the wrong one (`Eros` → Kerberos), so the output carries `target_name`, the object Horizons resolved. A name matching several major bodies (`Mars`) is rejected with each candidate's ID number, Earth is rejected as the observer's own body, a name containing an apostrophe is rejected because the Horizons search cannot match it, and one containing a character outside printable ASCII because Horizons refuses it (`Šteins` resolves as `2867;`). RA/Dec, distance, magnitude, constellation, and Sun elongation with its morning/evening side (Horizons quantity 23, S-O-T) over a time span; RA/Dec are astrometric ICRF (J2000), Horizons quantity 1, not the apparent of-date values `astronomy_get_sky_position` returns, and the constellation is computed from them in-process. Covers what the major-body set can't. `start`/`stop` are ISO 8601 (UTC, or with a `Z`/numeric offset) in years 0100 through 9999, Gregorian (extended before 1582), and reach Horizons as the resolved UTC instant, fractional seconds kept; `stop` equal to `start` returns one row. `step` is a positive count plus `m`, `h`, `d`, `mo`, or `y` (e.g. `"1d"`, `"1h"`, `"10m"`, `"3mo"`). Each page holds up to `limit` rows (default 200, maximum 90,000), with a resume `start` when the span continues. | `true` | `true` | `designation`, `latitude?`, `longitude?`, `elevation?`, `start?`, `stop?`, `step?`, `limit?` | time-series of positions |
 | `astronomy_get_satellite_passes` | *(extension, gated)* Visible passes of a satellite (ISS, by NORAD catalog number or catalog name) over an observer in the next `days` (default 7; 10 per call, `days` up to 30 searches the first 10 with a notice naming the `start` and `days` that continue). Fetches the GP element set from CelesTrak as OMM JSON, propagates with SGP4 (offline), returns pass rise/peak/set (rise and set within 1 s) with alt/az; a pass is kept when its visible stretch — satellite above the horizon and sunlit while the Sun is below −6° — reaches 10° elevation, and the stretch is returned as the eight `visible_*` fields. Exactly one of `norad_id` and `name` is required; a fixed alias table resolves the common names ISS / International Space Station, Hubble / Hubble Space Telescope / HST, and Tiangong / CSS / Chinese Space Station to their catalog numbers, and any other `name` is a case-insensitive substring match, so a broad one is rejected with the matching objects to choose from. A pass rising inside the window is reported through its set even when that falls after the window ends. NORAD IDs and names are found at celestrak.org or heavens-above.com. | `true` | `true` | one of `norad_id` / `name`, plus `latitude`, `longitude`, `elevation?`, `days?`, `start?`, `timezone?` | array of visible passes |
 
 Seven tools total. Five form the keyless offline core (always registered); two extensions
@@ -93,7 +93,7 @@ caller passes an IANA timezone, or derives one upstream by composing with `refer
   `meteor_shower` returns the maxima of nine major annual showers from a bundled table, and an
   observer adds the radiant's and the Sun's altitude at each. Every search stops at the end of
   the supported span (2100).
-- "What's visible now" workflow: enumerate naked-eye bodies, filter above-horizon, rank,
+- "What's visible now" workflow: enumerate naked-eye bodies, filter by minimum altitude, rank,
   annotate with a human-readable visibility note, and gate by sun altitude
   (daylight/twilight/dark).
 - Bundle a bright-star subset so the catalog-backed star slots (`DefineStar`) answer for
@@ -163,7 +163,7 @@ type Body =
 // "Alpha Canis Majoris" all resolve to Sirius. Unknown names throw `star_not_found`, listing
 // every catalog star.
 // Valid on `astronomy_get_sky_position` and `astronomy_get_rise_set`; `astronomy_list_visible`
-// uses `include_stars` (boolean, default false) to include all catalog stars above the horizon.
+// uses `include_stars` (boolean, default false) to include catalog stars meeting the same minimum altitude as the bodies.
 ```
 
 **SkyPosition** (output of `astronomy_get_sky_position`; per-row in `astronomy_list_visible`):
@@ -192,6 +192,8 @@ type Body =
   constellation: { abbreviation: string; name: string };  // Constellation(ra, dec) of the J2000 Equator(…, ofdate=false, aberration=false), not the of-date equatorial above
 }
 ```
+
+`height_above_horizon` is the observer’s vertical clearance above the reference terrain or sea surface. A positive value lowers the modeled horizon for rise and set. Twilight keeps its geometric thresholds and is reported only within the resulting night.
 
 **RiseSetEvent** (array element of `astronomy_get_rise_set`):
 
@@ -312,10 +314,10 @@ type Body =
 
 ```ts
 min_altitude: number   // minimum altitude filter in degrees, default 0. z.number().min(-90).max(90).default(0)
-                       // Use >0 to skip objects just grazing the horizon (e.g. 5 = require 5° clearance).
+                       // Positive values require clearance. Negative values include bodies below the horizon.
 include_stars: boolean // include catalog bright stars in the output, default false. z.boolean().default(false)
                        // When true, iterates the bundled 32-star catalog and includes
-                       // above-horizon entries alongside planets. Allocates DefineStar slots per call.
+                       // entries at or above min_altitude alongside planets. Allocates DefineStar slots per call.
 ```
 
 **VisibleBody** (array element of `astronomy_list_visible`) — a `SkyPosition` (above) plus:
@@ -323,7 +325,7 @@ include_stars: boolean // include catalog bright stars in the output, default fa
 ```ts
 {
   …SkyPosition,
-  rank: number;               // 1-based, brightest-and-highest first
+  rank: number;               // 1-based, above-horizon first, then magnitude ascending and altitude descending
   visibility_note: string;    // "Venus, mag -4.1, 12° above the W horizon — very bright"
                               // "Mars, mag 1.2, 35° above the W horizon — daylight, not naked-eye visible"
 }
@@ -357,9 +359,9 @@ include_stars: boolean // include catalog bright stars in the output, default fa
   points: EphemerisPoint[];
 }
 // Truncation is reported out-of-band via the enrichment block, not in the output object:
-//   enrichment: { truncated: boolean; shown: number; cap: number; dropped?: number }   // inline row cap = 200
-//   One page is fetched per call (at most 201 instants requested, 200 returned; the 201st only
-//   tells the parse the series continues). A `stop` equal to `start` returns the single row there.
+//   enrichment: { truncated: boolean; shown: number; cap: number; dropped?: number }   // applied page size, default 200
+//   Each request includes up to one extra scheduled instant to detect a continuation.
+//   A `stop` equal to `start` returns the single row there.
 //   Fractional seconds in `start` are kept on every row's time_utc. Month and year steps follow the
 //   calendar from `start`; a count of any size up to 2147483647 is accepted.
 //   When truncated, an enrichment notice names the instant the rows end at and the
@@ -504,7 +506,7 @@ workflows and the satellite extension.
 | # | Call | Purpose | Notes |
 |---|---|---|---|
 | 0 | `openstreetmap_search_places("Seattle")` *(other server)* | place name → lat/lon | the server does NOT geocode |
-| 1 | `astronomy_list_visible(lat, lon, time)` | iterate bodies → filter above-horizon → rank → annotate | internally calls `EphemerisService.position()` per body + the sun-altitude gate; no further hops |
+| 1 | `astronomy_list_visible(lat, lon, time)` | Filter by minimum altitude, rank and annotate each body | Calls `EphemerisService.position()` per body and computes the sky condition from the Sun's altitude |
 
 `astronomy_list_visible` is deliberately a one-call workflow tool: the agent supplies
 coordinates and gets a ranked, annotated, condition-gated answer without chaining.
@@ -633,6 +635,7 @@ public surface, so it is repeated per tool rather than extracted:
 | `astronomy_get_rise_set` | `invalid_time` | `InvalidParams` | As above, on `start`. |
 | `astronomy_get_rise_set` | `time_out_of_range` | `InvalidParams` | As above, on the requested start instant. |
 | `astronomy_get_rise_set` | `invalid_timezone` | `InvalidParams` | As above. |
+| `astronomy_get_rise_set` | `invalid_horizon` | `InvalidParams` | The reference terrain elevation is outside the atmosphere model’s −500 to 100,000 m range, or the height combination gives an undefined horizon dip. Check the observer’s elevation above sea level and vertical clearance above the reference terrain. |
 | `astronomy_get_rise_set` | `star_not_found` | `NotFound` | As on `astronomy_get_sky_position`, with the same recovery. |
 | `astronomy_get_rise_set` | `body_required` | `InvalidParams` | As on `astronomy_get_sky_position`: neither `body` nor a non-blank `star` was supplied. |
 | `astronomy_get_moon_phase` | `invalid_time` | `InvalidParams` | As above, on `time`. |
@@ -812,13 +815,14 @@ satellite enters shadow or after it leaves still counts, so `sunlit` means sunli
 and can be false on a returned pass. Rise, set, and the
 stretch's edges are bisected to 1 s between 30-second scan samples.
 
-**A Horizons page is one request.** The tool asks Horizons for at most 201 rows (the inline cap
-plus one, which tells the parse the series continues) rather than the whole span, since Horizons
-refuses a span projecting past its output-line ceiling and the rows past the cap were downloaded
-only to be dropped. The request pins `CAL_TYPE=GREGORIAN` so an ISO date before 1582-10-15 names
+**A Horizons page is one request.** `limit` defaults to 200 and clamps at 90,000 with a notice.
+The request includes one extra scheduled sample to detect continuation. This keeps the request
+below Horizons’ observed line ceiling even when the requested time span is longer.
+The request pins `CAL_TYPE=GREGORIAN` so an ISO date before 1582-10-15 names
 the instant it says rather than a Julian one, and years are limited to 0100 through 9999, the
 years Horizons reads as written. Month and year steps follow the calendar from `start`, so a
-resume `start` is derived by the same walk. A name matching several major bodies is an
+resume `start` is derived by the same walk. When the caller omitted `stop`, the continuation
+gives its resolved value so later pages retain the original 24-hour window. A name matching several major bodies is an
 `ambiguous_designation` listing each ID, not a retryable outage.
 
 **The Moon's phase longitude is not a phase angle.** `astronomy_get_moon_phase` reported
@@ -865,7 +869,7 @@ for twilight sky brightness is out of scope.
   resume `notice`. `astronomy_get_satellite_passes` emits `totalCount` and a resume `notice`
   when `days` passes its cap. `astronomy_get_ephemeris` (span/`step`) discloses when the inline
   row cap was hit via `ctx.enrich({ truncated, shown, cap })`. `astronomy_list_visible` returns the
-  full above-horizon set (at most 7 solar-system bodies + the 32 optional catalog stars), so no
+  full set meeting the altitude filter (at most 7 solar-system bodies + the 32 optional catalog stars), so no
   cap; `sky_condition`, `sun_altitude_degrees`, and `total_count` are plain output fields, so
   both client surfaces see the gate.
 - **Preserve uncertainty; never fabricate.** `magnitude`, `angular_diameter_arcsec`,
