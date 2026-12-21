@@ -105,6 +105,14 @@ const OUT_OF_SPAN_RECOVERY =
  */
 const STEP_TOO_BIG = /STEP_SIZE too big/;
 
+/** Horizons checks the projected length and the inclusive output count separately. */
+const OUTPUT_LENGTH_EXCEEDED =
+  /^(?:Output length exceeded, \d+ times requested, max\. is \d+|Projected output length \(~\d+\) exceeds \d+ -- change step-size)[ \t]*$/m;
+
+/** Recovery for both projected and actual row limits, also advertised by the tool. */
+export const OUTPUT_LENGTH_RECOVERY =
+  'Lower limit or shorten the span by moving stop closer to start. Keep the same step to preserve the sampling interval.';
+
 /** Recovery hint for an over-long step, byte-identical to the tool's `invalid_step` recovery. */
 const INVALID_STEP_RECOVERY =
   'Pass step as a count up to 2147483647 plus m, h, d, mo, or y — for example "10m", "1h", or "1d" — and shorter than the span of data Horizons holds for the target, then retry.';
@@ -281,7 +289,7 @@ export class HorizonsService {
    * so the caller is not told to retry; only an answer none of them explains falls to
    * the retryable outage. Refusals the tool prevents before the request — a date it
    * cannot read, a stop not after start, a step count it cannot read, a blank target, an
-   * observer altitude out of range, a span past its row ceiling — are not matched here.
+   * observer altitude out of range — are not matched here.
    */
   private parse(
     designation: string,
@@ -291,6 +299,12 @@ export class HorizonsService {
     limit: number,
   ): EphemerisResult {
     const hasBlock = text.includes('$$SOE');
+    if (!hasBlock && OUTPUT_LENGTH_EXCEEDED.test(text)) {
+      throw invalidParams('JPL Horizons refused this page because it exceeds its row limit.', {
+        reason: 'output_length_exceeded',
+        recovery: { hint: OUTPUT_LENGTH_RECOVERY },
+      });
+    }
     if (!hasBlock && STEP_TOO_BIG.test(text)) {
       throw invalidParams(
         `Step "${step}" is longer than the span of data JPL Horizons holds for "${designation}".`,

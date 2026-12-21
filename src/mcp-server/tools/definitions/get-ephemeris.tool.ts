@@ -11,12 +11,15 @@ import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { SkyPositionOutput } from '@/mcp-server/tools/definitions/get-sky-position.tool.js';
 import { num, sig } from '@/mcp-server/tools/format-numbers.js';
 import { parseIsoInstant } from '@/services/ephemeris/iso-time.js';
-import { getHorizonsService } from '@/services/horizons/horizons-service.js';
+import {
+  getHorizonsService,
+  OUTPUT_LENGTH_RECOVERY,
+} from '@/services/horizons/horizons-service.js';
 
 const DEFAULT_PAGE_LIMIT = 200;
 
-/** Leaves room for the lookahead row below Horizons' observed 90,024-row ceiling. */
-const MAX_PAGE_LIMIT = 90_000;
+/** Reserve one of Horizons' 90,000 inclusive samples for continuation detection. */
+const MAX_PAGE_LIMIT = 89_999;
 
 /**
  * The calendar years JPL Horizons reads from the ISO 8601 date this tool sends, measured
@@ -116,12 +119,9 @@ function nextStepInstant(instant: string, step: ParsedStep): string | undefined 
  * The STOP_TIME to send for one page: one sample past the applied limit when that
  * comes before the requested stop, otherwise the requested stop.
  *
- * Horizons prints every row through STOP_TIME and refuses outright, with no ephemeris
- * block, a span projecting past its undocumented output-line ceiling (90,024 rows when
- * measured), so sending the whole span both downloaded rows the page never shows and
- * failed long spans at fine steps. The extra row past the cap is what tells the parse the
- * series continues. The walk stops at the requested stop, and a step it cannot advance
- * leaves the request as asked.
+ * Horizons includes STOP_TIME and refuses spans beyond either its projected or actual
+ * row limit. Request just one extra row to detect continuation. The walk stops at the
+ * requested stop, and a step it cannot advance leaves the request as asked.
  */
 function pageStop(
   start: string,
@@ -378,6 +378,13 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
       // Verbatim the hint HorizonsService throws with.
       recovery:
         'Horizons refuses this request the same way on every attempt, so do not retry it unchanged: correct the input the message names — the designation as a record-resolving form such as "433;", or the start, stop, step, or observer coordinates — then call again.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'output_length_exceeded',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'JPL Horizons refused the actual or projected number of rows in the page.',
+      recovery: OUTPUT_LENGTH_RECOVERY,
       thrownBy: 'service',
     },
     {

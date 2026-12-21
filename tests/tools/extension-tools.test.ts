@@ -7,7 +7,7 @@
  *
  *   Covers every declared `ctx.fail` reason (invalid_time, invalid_time_range,
  *   incomplete_observer, invalid_elevation, invalid_step, body_not_found, request_rejected,
- *   horizons_unavailable,
+ *   output_length_exceeded, horizons_unavailable,
  *   tle_not_found, object_decayed, time_out_of_range, celestrak_unavailable,
  *   malformed_element_set), the split between a CelesTrak outage and a 200 whose GP
  *   record fails OMM validation — one retryable, one permanent — the
@@ -807,8 +807,9 @@ function horizonsRowInstants(
   return rows;
 }
 
-/** Horizons' row-count ceiling, from its refusal "Projected output length (~N) exceeds 90024". */
+/** The projected ceiling and the separate lower ceiling for inclusive samples. */
 const HORIZONS_PROJECTED_ROW_LIMIT = 90_024;
+const HORIZONS_ROW_LIMIT = 90_000;
 
 /**
  * A `fetch` stub that answers like Horizons does for the request it receives: the rows from
@@ -854,6 +855,11 @@ function stubHorizonsSeries(
     const last = instants.at(-1);
     if (options.appendStopRow && last !== undefined && last.getTime() < new Date(stop).getTime()) {
       instants.push(new Date(stop));
+    }
+    if (instants.length > HORIZONS_ROW_LIMIT) {
+      return new Response(
+        horizonsRefusal('Output length exceeded, 90000 times requested, max. is 90000'),
+      );
     }
     const rows = instants.map((t, i) =>
       i === options.dropRowAt
@@ -1247,20 +1253,46 @@ describe('astronomy_get_ephemeris — the request asks Horizons for one page', (
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
       shown: 1,
-      cap: 90_000,
+      cap: 89_999,
       truncated: false,
       notice: expect.stringContaining('90001'),
     });
-    expect(JSON.stringify(result.content)).toContain('90000');
+    expect(JSON.stringify(result.content)).toContain(
+      'Requested limit 90001 exceeds the maximum; applied limit 89999.',
+    );
+  });
+
+  it('accepts the exact maximum without a clamp notice', async () => {
+    stubHorizonsSeries();
+    const result = await runToolContract(getEphemerisTool, { ...month, stop: start, limit: 89999 });
+    expect(result.structuredContent).toMatchObject({ shown: 1, cap: 89999, truncated: false });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(firstText(result)).not.toContain('applied limit');
+  });
+
+  it('reserves one inclusive row at the ceiling and resumes on that row', async () => {
+    const spy = stubHorizonsSeries();
+    const stop = '2027-01-01T00:00:00Z';
+    const page = await pageThrough(start, stop, '1m', 90000);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(sentStopTime(spy)).toBe('2026-03-04T11:59:00.000Z');
+    expect(page.merged).toMatchObject({ shown: 89999, cap: 89999, truncated: true });
+    expect(page.merged.notice).toContain(
+      'Requested limit 90000 exceeds the maximum; applied limit 89999.',
+    );
+    expect(page.times.at(-1)).toBe('2026-03-04T11:58:00.000Z');
+    expect(page.resume).toBe('2026-03-04T11:59:00.000Z');
+    const next = await pageThrough(String(page.resume), stop, '1m', 1);
+    expect(next.times).toEqual(['2026-03-04T11:59:00.000Z']);
   });
 
   it('bounds a long request below the Horizons ceiling and combines all page notices', async () => {
     const spy = stubHorizonsSeries({ dropRowAt: 50 });
     const page = await pageThrough(start, '2027-01-01T00:00:00Z', '1m', 90001);
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(sentStopTime(spy)).toBe('2026-03-04T12:00:00.000Z');
-    expect(page.merged).toMatchObject({ shown: 90000, cap: 90000, dropped: 1, truncated: true });
-    expect(page.resume).toBe('2026-03-04T12:01:00.000Z');
+    expect(sentStopTime(spy)).toBe('2026-03-04T11:59:00.000Z');
+    expect(page.merged).toMatchObject({ shown: 89999, cap: 89999, dropped: 1, truncated: true });
+    expect(page.resume).toBe('2026-03-04T12:00:00.000Z');
     expect(page.merged.notice).toContain('90001');
     expect(page.merged.notice).toContain('Dropped 1 of the rows');
   });
@@ -2414,6 +2446,51 @@ function horizonsRefusal(line: string): string {
 }
 
 describe('astronomy_get_ephemeris — Horizons refusals a retry cannot change', () => {
+  const lengths = [
+    'Output length exceeded, 90000 times requested, max. is 90000',
+    'Projected output length (~525601) exceeds 90024 -- change step-size',
+  ];
+  const input = { designation: '433;', start: '2026-01-01T00:00:00Z' };
+
+  it.each([...lengths, 'Output length exceeded, 307800 times requested, max. is 90000'])(
+    'reports a nonretryable output limit for %s',
+    async (line) => {
+      stubFetch(horizonsRefusal(`${line}\r\n`));
+      const result = await runToolContract(getEphemerisTool, input);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const error = errorEnvelope(result);
+      expect(error?.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error?.data?.reason).toBe('output_length_exceeded');
+      const hint = declaredRecovery(getEphemerisTool.errors, 'output_length_exceeded');
+      expect(hint).toContain('Lower limit or shorten the span');
+      expect(error?.data?.recovery?.hint).toBe(hint);
+      expect(declaredRetryable(getEphemerisTool.errors, 'output_length_exceeded')).not.toBe(true);
+      expect(firstText(result)).toContain('(reason output_length_exceeded');
+      expect(firstText(result)).toContain(`Recovery: ${hint}`);
+    },
+  );
+
+  it.each(lengths)('prefers a valid table to a header containing %s', async (line) => {
+    const table = horizonsGeocentric(['2026-Jan-01 00:00, , , 45, 12, 9, 5, 1.5, 0']);
+    stubFetch(`${line}\n${table}`);
+    const result = await runToolContract(getEphemerisTool, input);
+    expect(result.structuredContent).toMatchObject({ shown: 1, cap: 200 });
+    expect(firstText(result)).toContain('2026-01-01T00:00:00.000Z');
+  });
+
+  it.each([
+    'Unknown output error',
+    'Output length exceeded, 90000 times requested, max. is unknown',
+    'Projected output length (~525601) exceeds 90024 -- change format',
+    ...lengths.map((line) => `Example: ${line}`),
+  ])('keeps an unrecognized response retryable for %s', async (line) => {
+    stubFetch(horizonsRefusal(line));
+    const result = await runToolContract(getEphemerisTool, input);
+    expect(errorEnvelope(result)?.data?.reason).toBe('horizons_unavailable');
+    expect(declaredRetryable(getEphemerisTool.errors, 'horizons_unavailable')).toBe(true);
+    expect(firstText(result)).toContain('retry in a few minutes');
+  });
+
   /**
    * Horizons gives each of these answers identically every time, so none is the retryable
    * horizons_unavailable. Lines transcribed from live responses to input the tool accepted.
