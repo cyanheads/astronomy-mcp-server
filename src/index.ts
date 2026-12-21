@@ -43,6 +43,7 @@ const extensionTools = [
 await createApp({
   name: 'astronomy-mcp-server',
   title: 'astronomy-mcp-server',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   /**
    * Declared here rather than left to the `auto` default so the posture travels with the
    * source instead of with whatever the deployment happens to export. Every tool is a pure
