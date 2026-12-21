@@ -29,6 +29,7 @@ import {
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { findEventsTool } from '@/mcp-server/tools/definitions/find-events.tool.js';
 import { EphemerisService } from '@/services/ephemeris/ephemeris-service.js';
+import { phaseNameFromLongitude } from '@/services/ephemeris/moon-phase-name.js';
 import { STAR_CATALOG } from '@/services/ephemeris/star-catalog.js';
 import type {
   EventBodyName,
@@ -53,6 +54,21 @@ const SEATTLE = { latitude: 47.6062, longitude: -122.3321, elevation: 56 };
 const ROME = { latitude: 41.9, longitude: 12.5, elevation: 0 };
 
 describe('moonPhase', () => {
+  it.each([
+    [354, 6, 'Waning Crescent', 'New Moon', 'Waxing Crescent'],
+    [84, 96, 'Waxing Crescent', 'First Quarter', 'Waxing Gibbous'],
+    [174, 186, 'Waxing Gibbous', 'Full Moon', 'Waning Gibbous'],
+    [264, 276, 'Waning Gibbous', 'Last Quarter', 'Waning Crescent'],
+  ] as const)(
+    'includes both edges of the %d° to %d° principal phase',
+    (start, end, before, name, after) => {
+      expect(phaseNameFromLongitude(start - 0.001)).toBe(before);
+      expect(phaseNameFromLongitude(start)).toBe(name);
+      expect(phaseNameFromLongitude(end)).toBe(name);
+      expect(phaseNameFromLongitude(end + 0.001)).toBe(after);
+    },
+  );
+
   it('reports a full moon near 2024-04-23T23:49Z', () => {
     const result = svc.moonPhase(new Date('2024-04-23T23:49:00Z'));
     expect(result.phaseName).toBe('Full Moon');

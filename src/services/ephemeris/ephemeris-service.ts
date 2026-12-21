@@ -62,6 +62,7 @@ import {
 import { BODY_META } from './body-data.js';
 import { parseIsoInstant } from './iso-time.js';
 import { findShower, METEOR_SHOWERS, type MeteorShower } from './meteor-showers.js';
+import { phaseNameFromLongitude } from './moon-phase-name.js';
 import { riseSetHorizon } from './rise-set-horizon.js';
 import { CONSTELLATION_GENITIVES, GREEK_LETTERS, STAR_CATALOG } from './star-catalog.js';
 import type {
@@ -1484,19 +1485,6 @@ function quarterName(index: number): QuarterName {
     default:
       return 'last_quarter';
   }
-}
-
-/** Human phase name from the Moon–Sun longitude difference (0=new, 90=first, 180=full, 270=last). */
-function phaseNameFromLongitude(longitude: number): string {
-  const a = toTurn(longitude);
-  if (a < 22.5 || a >= 337.5) return 'New Moon';
-  if (a < 67.5) return 'Waxing Crescent';
-  if (a < 112.5) return 'First Quarter';
-  if (a < 157.5) return 'Waxing Gibbous';
-  if (a < 202.5) return 'Full Moon';
-  if (a < 247.5) return 'Waning Gibbous';
-  if (a < 292.5) return 'Last Quarter';
-  return 'Waning Crescent';
 }
 
 /**

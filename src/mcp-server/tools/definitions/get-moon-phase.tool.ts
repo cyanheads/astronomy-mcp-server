@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { num, pct } from '@/mcp-server/tools/format-numbers.js';
 import { getEphemerisService } from '@/services/ephemeris/ephemeris-service.js';
+import { PHASE_WINDOW_DEGREES } from '@/services/ephemeris/moon-phase-name.js';
 
 const QUARTER_LABEL: Record<string, string> = {
   new: 'New Moon',
@@ -34,7 +35,7 @@ export const MoonPhaseOutput = z.object({
   phase_name: z
     .string()
     .describe(
-      'Human-readable phase name (New Moon, Waxing Crescent, First Quarter, …, Waning Crescent).',
+      `New Moon, First Quarter, Full Moon or Last Quarter when phase longitude is within ±${PHASE_WINDOW_DEGREES}° (inclusive) of 0°, 90°, 180° or 270° respectively. Otherwise a waxing or waning crescent or gibbous phase. See next_quarters for exact times.`,
     ),
   age_days: z.number().describe('Synodic age in days since the previous new moon.'),
   next_quarters: z

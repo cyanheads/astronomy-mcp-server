@@ -192,6 +192,29 @@ describe('astronomy_get_sky_position', () => {
 });
 
 describe('astronomy_get_moon_phase', () => {
+  it('keeps the measured phase and the exact quarter schedule separate from the label', async () => {
+    const result = await runToolContract(getMoonPhaseTool, {
+      time: '2026-11-30T12:00:00Z',
+      timezone: 'America/Los_Angeles',
+    });
+    const phase = getMoonPhaseTool.output.parse(result.structuredContent);
+    expect(phase.time_local).toBe('2026-11-30T04:00:00-08:00');
+    expect(phase.phase_longitude_degrees).toBeCloseTo(260.44138, 5);
+    expect(phase.illuminated_fraction).toBeCloseTo(0.584258, 6);
+    expect(phase.age_days).toBeCloseTo(21.20645, 5);
+    expect(phase.next_quarters.map((q) => [q.quarter, q.time_utc, q.time_local])).toEqual([
+      ['last_quarter', '2026-12-01T06:09:14.538Z', '2026-11-30T22:09:14-08:00'],
+      ['new', '2026-12-09T00:52:31.284Z', '2026-12-08T16:52:31-08:00'],
+      ['first_quarter', '2026-12-17T05:43:14.883Z', '2026-12-16T21:43:14-08:00'],
+      ['full', '2026-12-24T01:28:45.040Z', '2026-12-23T17:28:45-08:00'],
+    ]);
+    expect(phase.phase_name).toBe('Waning Gibbous');
+    expect(result.content[0]).toMatchObject({
+      type: 'text',
+      text: expect.stringMatching(/^## Moon — Waning Gibbous\n/),
+    });
+  });
+
   it('returns a schema-conforming phase record', async () => {
     const ctx = createMockContext({ errors: getMoonPhaseTool.errors });
     const input = getMoonPhaseTool.input.parse({ time: '2024-04-23T23:49:00Z' });
