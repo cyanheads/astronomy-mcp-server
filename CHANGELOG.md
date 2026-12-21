@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.3](changelog/0.5.x/0.5.3.md) — 2026-12-20
+
+Horizons pages reserve one row for continuation, and principal lunar phase names apply within 6° of each quarter.
+
 ## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-11-27
 
 Model a lower horizon for rise and set, rank visible objects by horizon position, and choose how many JPL Horizons samples each page returns.

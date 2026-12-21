@@ -1,6 +1,6 @@
 # astronomy-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 00:40:42
+Generated on: 2026-12-21 04:16:36
 
 ```text
 astronomy-mcp-server/
@@ -169,6 +169,7 @@ astronomy-mcp-server/
 │   │   │   ├── ephemeris-service.ts
 │   │   │   ├── iso-time.ts
 │   │   │   ├── meteor-showers.ts
+│   │   │   ├── moon-phase-name.ts
 │   │   │   ├── rise-set-horizon.ts
 │   │   │   ├── star-catalog.ts
 │   │   │   └── types.ts
@@ -221,6 +222,7 @@ astronomy-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
