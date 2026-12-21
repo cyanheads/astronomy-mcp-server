@@ -130,11 +130,7 @@ export interface VisibleBody extends SkyPosition {
 
 /** Sky-condition gate derived from the Sun's altitude. */
 export type SkyCondition =
-  | 'daylight'
-  | 'civil_twilight'
-  | 'nautical_twilight'
-  | 'astronomical_twilight'
-  | 'dark';
+  'daylight' | 'civil_twilight' | 'nautical_twilight' | 'astronomical_twilight' | 'dark';
 
 export interface ListVisibleResult {
   bodies: VisibleBody[];

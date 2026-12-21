@@ -42,4 +42,4 @@
 /vitest.config.ts
 # Server-specific root files the template cannot know about.
 /CITATION.cff
-/.tsbuildinfo
+/.tsbuildinfo*

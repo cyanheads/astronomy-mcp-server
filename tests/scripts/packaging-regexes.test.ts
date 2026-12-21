@@ -14,30 +14,13 @@ import {
   BUILD_ONLY_ENTRY as CLEAN_BUILD_ONLY_ENTRY,
   NATIVE_BINDING_ENTRY as CLEAN_NATIVE_BINDING_ENTRY,
   NODE_GYP_OUTPUT as CLEAN_NODE_GYP_OUTPUT,
+  TEST_SUITE_ENTRY as CLEAN_TEST_SUITE_ENTRY,
   filterAgentDocEntries,
   filterNativeBindingEntries,
+  filterTestSuiteEntries,
 } from '../../scripts/clean-mcpb.js';
 
-/** The `scripts/lint-packaging.ts` exports this suite reads. */
-interface LintPackagingModule {
-  AGENT_DOC_ENTRY: RegExp;
-  BUILD_ONLY_ENTRY: RegExp;
-  checkBundleEntries: (entries: string[], bundleLabel: string) => string[];
-  NATIVE_BINDING_ENTRY: RegExp;
-  NODE_GYP_OUTPUT: RegExp;
-}
-
-/**
- * Loaded by URL at run time rather than through a static import. The script's
- * validator fallback imports `../src/mcp-server/skills.js`, a path that exists
- * only in the mcp-ts-core repository, so a static import pulls the script into
- * this project's `tsc` program and fails the typecheck
- * (cyanheads/mcp-ts-core#797). The shape assertions below stand in for the
- * type check the import no longer gets.
- */
-const lint = (await import(
-  new URL('../../scripts/lint-packaging.ts', import.meta.url).href
-)) as LintPackagingModule;
+import * as lint from '../../scripts/lint-packaging.js';
 
 describe('lint-packaging exports the members this suite reads', () => {
   it('has the regexes and the bundle check', () => {
@@ -46,6 +29,7 @@ describe('lint-packaging exports the members this suite reads', () => {
       lint.BUILD_ONLY_ENTRY,
       lint.NATIVE_BINDING_ENTRY,
       lint.NODE_GYP_OUTPUT,
+      lint.TEST_SUITE_ENTRY,
     ]) {
       expect(regex).toBeInstanceOf(RegExp);
     }
@@ -59,6 +43,7 @@ describe('bundle entry regexes stay in sync across the two scripts', () => {
     ['NATIVE_BINDING_ENTRY', lint.NATIVE_BINDING_ENTRY, CLEAN_NATIVE_BINDING_ENTRY],
     ['NODE_GYP_OUTPUT', lint.NODE_GYP_OUTPUT, CLEAN_NODE_GYP_OUTPUT],
     ['BUILD_ONLY_ENTRY', lint.BUILD_ONLY_ENTRY, CLEAN_BUILD_ONLY_ENTRY],
+    ['TEST_SUITE_ENTRY', lint.TEST_SUITE_ENTRY, CLEAN_TEST_SUITE_ENTRY],
   ])('%s is identical in clean-mcpb and lint-packaging', (_name, linted, cleaned) => {
     expect(linted.source).toBe(cleaned.source);
     expect(linted.flags).toBe(cleaned.flags);
@@ -90,6 +75,20 @@ describe('bundle entry classification', () => {
     expect(filterNativeBindingEntries(entries)).toEqual([
       'node_modules/@duckdb/node-bindings-darwin-arm64/duckdb.node',
     ]);
+  });
+
+  it('strips dependency test suites while preserving nested runtime directories', () => {
+    const suites = [
+      'node_modules/foo/test/index.js',
+      'node_modules/@scope/pkg/tests/example.json',
+      'node_modules/foo/node_modules/bar/__tests__/case.js',
+      'node_modules/foo/dist/index.test.mjs',
+      'node_modules/foo/dist/index.spec.ts',
+    ];
+    const runtime = ['node_modules/foo/lib/tests/index.js', 'dist/foo.test.js'];
+    expect(filterTestSuiteEntries([...suites, ...runtime])).toEqual(suites);
+    expect(lint.checkBundleEntries(suites, 'test.mcpb')[0]).toContain('5 dependency test-suite');
+    expect(lint.checkBundleEntries(runtime, 'test.mcpb')).toEqual([]);
   });
 
   it('reports both classes separately and passes a clean listing', () => {
