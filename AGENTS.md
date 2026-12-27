@@ -2,9 +2,9 @@
 
 **Server:** astronomy-mcp-server
 **Version:** 0.5.3
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -19,22 +19,23 @@ Observational astronomy, computed in-process. The core is keyless and offline �
 
 | Tool | What it computes |
 |:-----|:-----------------|
-| `astronomy_get_sky_position` | Apparent topocentric position of one body or named star — equatorial / horizontal / ecliptic, magnitude, angular diameter, phase, Sun elongation, constellation |
-| `astronomy_get_rise_set` | Rise / set / transit cycles of one body or named star (31 per call), with optional `height_above_horizon` for an elevated viewpoint, plus twilight bands for the Sun and `night_in_progress` when the start falls at night; circumpolar / never-rises notes |
-| `astronomy_get_moon_phase` | Phase longitude, illumination, synodic age, next four quarter phases |
-| `astronomy_find_events` | Next N (20 per call) of: equinox, solstice, moon_quarter, lunar/solar eclipse (with a `timezone`, contacts also in `contacts_local`), opposition, conjunction (with the Sun, or two bodies via `body2`), max_elongation, perigee_apogee, meteor_shower (nine major showers' maxima from the bundled IMO table; `shower` narrows to one) |
+| `astronomy_get_sky_position` | Apparent topocentric position of a body, star or fixed J2000 direction — equatorial / horizontal / ecliptic, magnitude, angular diameter, phase, Moon separation, Sun elongation, constellation |
+| `astronomy_get_rise_set` | Rise / set / transit cycles of a body, star or fixed J2000 direction (31 per call), with transit measurements and optional `height_above_horizon` for an elevated viewpoint, plus twilight bands for the Sun and `night_in_progress` when the start falls at night; circumpolar / never-rises notes |
+| `astronomy_get_moon_phase` | Phase longitude, illumination, synodic age, next four quarter phases with geocentric distances |
+| `astronomy_find_events` | Next N (20 per call) of: equinox, solstice, moon_quarter, lunar/solar eclipse (contact altitudes and azimuths with an observer, `contacts_local` with a `timezone`), opposition, conjunction (with the Sun, or two bodies via `body2`), max_elongation, perigee_apogee, meteor_shower (nine major showers' maxima from the bundled IMO table; `shower` narrows to one) |
 | `astronomy_list_visible` | One-call "what is up now" — naked-eye bodies (+ optional catalog stars) at or above `min_altitude`, ranked with above-horizon bodies first and a visibility note per body |
 
 Plus the `astronomy://body/{body}` resource (static reference card) and the `astronomy_stargazing_plan` prompt (chains the tools for a "plan tonight from <place>" workflow). One published skill, `skills/astronomy-guide/SKILL.md`, carries the cross-tool workflows and gates the tool descriptions can't (local-night anchoring, listed ≠ visible, Moon interference, eclipses from a place, meteor showers, the extension gates); `createApp({ skills: 'skills' })` serves it over MCP. A behavior change that falsifies one of its claims updates the skill in the same commit.
 
-**Two gated, network-backed extensions** register only when their env gate is on (default deployment is keyless + offline):
+**Three gated, network-backed extensions** register only when their env gate is on (default deployment is keyless + offline):
 
 - `astronomy_get_ephemeris` — small-body / spacecraft ephemeris from JPL Horizons, one page per call (`limit` defaults to 200 and clamps at 89,999). Gate: `ASTRONOMY_ENABLE_HORIZONS`.
-- `astronomy_get_satellite_passes` — visible passes (kept by their sunlit, dark-sky stretch, returned as `visible_*`) via a CelesTrak TLE propagated with SGP4 offline, 10 days per call. Gate: `ASTRONOMY_ENABLE_SATELLITES`.
+- `astronomy_find_close_approaches` — Earth encounters from JPL CAD, 20 per page by default (maximum 1,000). Pass `ephemeris_designation` to `astronomy_get_ephemeris`. Both tools share `ASTRONOMY_ENABLE_HORIZONS`.
+- `astronomy_get_satellite_passes` — visible passes (kept by their sunlit, dark-sky stretch, returned as `visible_*`) via a CelesTrak GP element set propagated with SGP4 offline, 10 days per call, with `element_set_epoch_utc` even for an empty page. Gate: `ASTRONOMY_ENABLE_SATELLITES`.
 
-Both extension services carry their own timeout + retry boundary, cache nothing on disk (Horizons is stateless; the satellite TLE cache is an in-process TTL `Map`), and degrade loudly — on any upstream failure they catch the framework's status-mapped `McpError` and re-throw a clean typed domain error (`{ reason, recovery }`, no `statusCode` / `responseBody` / `requestId` / internal URL), carrying the original as `cause` for server-side logs only. They never substitute core output.
+JPL requests share one process-wide queue in `src/services/jpl/jpl-client.ts`, including retries and body reads. Preserve cancellation and `pacer_shed` through both JPL service boundaries. CelesTrak has independent retries and an in-process TTL `Map` of element sets. Nothing is cached on disk. Wrap upstream failures in typed domain errors with `reason` and `recovery`. Keep the original as `cause` for server-side logs only, without exposing upstream status, response body, request ID or internal URL. Never substitute core output.
 
-**Config** (`src/config/server-config.ts`) is entirely optional — the core needs none. Every variable gates or tunes the two extensions (`ASTRONOMY_ENABLE_*`, `ASTRONOMY_*_BASE_URL`, `ASTRONOMY_DEFAULT_TIMEZONE`, `ASTRONOMY_REQUEST_TIMEOUT_MS`, `ASTRONOMY_TLE_CACHE_TTL_MS`).
+**Config** (`src/config/server-config.ts`) is optional. `ASTRONOMY_DEFAULT_TIMEZONE` applies wherever a tool accepts `timezone`. `ASTRONOMY_ENABLE_*`, `ASTRONOMY_*_BASE_URL`, `ASTRONOMY_REQUEST_TIMEOUT_MS` and `ASTRONOMY_TLE_CACHE_TTL_MS` control the extensions. The Horizons URL override leaves CAD on its own endpoint.
 
 ---
 
@@ -43,7 +44,7 @@ Both extension services carry their own timeout + retry boundary, cache nothing 
 - **Logic throws, framework catches.** Tool/resource handlers are pure — throw on failure, no `try/catch`. Plain `Error` is fine; the framework catches, classifies, and formats. Use error factories (`notFound()`, `validationError()`, etc.) when the error code matters.
 - **Use `ctx.log`** for request-scoped logging. No `console` calls.
 - **Use `ctx.state`** for tenant-scoped storage. Never access persistence directly.
-- **Need input the caller didn't supply?** `return ctx.requestInput(...)` and read `ctx.inputs` when the handler is re-entered. Never `await` for user input mid-handler. No handler here does — every tool is a pure computation over its arguments, which is why the server runs stateless.
+- **Need input the caller didn't supply?** `return ctx.requestInput(...)` and read `ctx.inputs` when the handler is re-entered. Never `await` for user input mid-handler. No handler here requires a second round trip.
 - **Secrets in env vars only** — never hardcoded.
 - **Cut noise.** Add only what earns its place: no speculative generality, no guards for states the framework already prevents (Zod-validated params, classified errors), no abstraction until a third caller proves it, no option nothing sets.
 - **Close the loop on issues.** When implementing work tracked by a GitHub issue, comment on the issue with what landed and close it. Do both — a comment without a close leaves stale issues open; a close without a comment leaves no record of what shipped. The comment is for future readers — state the concrete changes, not the conversation that produced them.
@@ -208,9 +209,9 @@ Nothing this server advertises varies by caller, so `createApp({ cacheHints })` 
 
 ### Session mode
 
-`stateless`, declared in `src/index.ts` via `createApp({ sessionMode: 'stateless' })`, set in the `Dockerfile`, and set actively in `.env.example`. The `src/` declaration is the durable form — the posture travels with the source rather than with whatever a deployment happens to export — and `MCP_SESSION_MODE` still wins when it carries a meaningful value, which is how an operator overrides it. The mode a stateless server gives up is the 2025-era multi-round-trip shim, and no handler here calls `ctx.requestInput` — every tool is a pure function of its arguments — so there is nothing to give up. That absent call site is also why `require: 'stateful'` is not declared: there is no capability worth failing startup over. stdio and 2026-07-28 clients behave identically under either mode, so a green field test says nothing about this choice; the absent call site is the reason.
+`stateless`, declared in `src/index.ts` via `createApp({ sessionMode: 'stateless' })`, set in the `Dockerfile`, and set actively in `.env.example`. The `src/` declaration is the durable form — the posture travels with the source rather than with whatever a deployment happens to export — and `MCP_SESSION_MODE` still wins when it carries a meaningful value, which is how an operator overrides it. The mode a stateless server gives up is the 2025-era multi-round-trip shim, and no handler here calls `ctx.requestInput`, so there is nothing to give up. That absent call site is also why `require: 'stateful'` is not declared: there is no capability worth failing startup over. stdio and 2026-07-28 clients behave identically under either mode, so a green field test says nothing about this choice; the absent call site is the reason.
 
-No service allocates a watcher, socket, or ref'd timer — the satellite TLE cache is a plain `Map` whose entries expire on read — so `createApp({ teardown })` is deliberately not declared. Add it the moment a service grows a handle that outlives a request.
+`createApp({ teardown: disposeJplClient })` disposes the shared JPL pacer and rejects queued calls on shutdown. The satellite element cache expires entries on read.
 
 ---
 
@@ -241,7 +242,7 @@ For a declared reason, the framework fills `data.retryable` from the contract wh
 
 **Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
-Most of this server's declared reasons are raised below the handler — `EphemerisService.resolveTime()` / `resolveTimezone()` / `lookupStar()`, `resolveBody()` / `resolvePair()`, and the two extension services — and carry their hint inline because those call sites take no `ctx` — except `resolveTime()`'s `time_out_of_range` and the `body_required` `resolveBody()` / `resolvePair()` raise, which carry none, so each calling tool's declared `recovery` fills it (the `start` tools say "start date", and `get_satellite_passes` names the element set's epoch). Those entries are marked `thrownBy: 'service'`; the handler-local preconditions (`body_required` on `get_sky_position`, `get_rise_set`, and `find_events`, `find_events`'s `incomplete_observer`, `invalid_target`, the `get_ephemeris` argument gates, `unknown_body`) are the ones that throw through `ctx.fail`. A contract entry whose hint is written at a service throw site must repeat that string verbatim, since nothing links the two — `tests/tools/error-contract-coverage.test.ts` holds both halves of that line.
+Most of this server's declared reasons are raised below the handler — `EphemerisService.resolveTime()` / `resolveTimezone()` / `lookupStar()`, `resolveBody()` / `resolvePair()`, and the extension services — and carry their hint inline because those call sites take no `ctx` — except `resolveTime()`'s `time_out_of_range` and the `body_required` `resolveBody()` / `resolvePair()` raise, which carry none, so each calling tool's declared `recovery` fills it (the `start` tools say "start date", and `get_satellite_passes` names the element set's epoch). Those entries are marked `thrownBy: 'service'`; the handler-local preconditions (`body_required` on `get_sky_position`, `get_rise_set`, and `find_events`, `find_events`'s `incomplete_observer`, `invalid_target`, the `get_ephemeris` argument gates, `unknown_body`) are the ones that throw through `ctx.fail`. A contract entry whose hint is written at a service throw site must repeat that string verbatim, since nothing links the two — `tests/tools/error-contract-coverage.test.ts` holds both halves of that line.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -289,9 +290,10 @@ src/
   config/
     server-config.ts                    # Server-specific env vars (Zod schema)
   services/
-    [domain]/
-      [domain]-service.ts               # Domain service (init/accessor pattern)
-      types.ts                          # Domain types
+    ephemeris/                          # Offline core and shared observer geometry
+    horizons/                           # Horizons requests and table parsing
+    jpl/                                # JPL queue, designations and close approaches
+    satellite/                          # CelesTrak element sets and SGP4
   mcp-server/
     tools/definitions/
       [tool-name].tool.ts               # Tool definitions
@@ -387,7 +389,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -462,7 +464,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
