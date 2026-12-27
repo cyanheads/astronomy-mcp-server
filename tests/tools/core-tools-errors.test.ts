@@ -37,6 +37,7 @@ import { STAR_CATALOG } from '@/services/ephemeris/star-catalog.js';
 import type {
   EventBodyName,
   EventName,
+  EventRecord,
   PairBodyName,
   RiseSetEvent,
 } from '@/services/ephemeris/types.js';
@@ -404,45 +405,49 @@ describe('astronomy_get_rise_set — a count past the per-call cap', () => {
     expect(allText(result)).toContain(out.notice!);
   });
 
-  it('resumes at the named start without repeating or skipping a cycle', async () => {
-    const svc = getEphemerisService();
-    const sites = [
-      { latitude: 47.6, longitude: -122.33 },
-      { latitude: 69.65, longitude: 18.96 },
-      { latitude: -33.9, longitude: 18.4 },
-    ];
-    for (const site of sites) {
-      for (const body of ['sun', 'moon', 'mars', 'jupiter'] as const) {
-        const label = `${body} at ${site.latitude}`;
-        const start = '2026-10-15T19:00:00Z';
-        const first = await call({ body, ...site, start, count: 40 });
-        const resume = resumeOf(first.out.notice);
-        expect(resume?.count, label).toBe(9);
-        const rest = await call({ body, ...site, ...resume });
-        expect(rest.out.notice, label).toBeUndefined();
-        const uncapped = svc.riseSet(
-          { kind: 'body', body },
-          { ...site, elevation: 0 },
-          new Date(start),
-          40,
-        );
-        expect([...first.out.events, ...rest.out.events].map(wireKey), label).toEqual(
-          uncapped.map(serviceKey),
-        );
-      }
-    }
-  });
+  const sites = [
+    { latitude: 47.6, longitude: -122.33 },
+    { latitude: 69.65, longitude: 18.96 },
+    { latitude: -33.9, longitude: 18.4 },
+  ];
+  it.each(
+    sites.flatMap((site) =>
+      (['sun', 'moon', 'mars', 'jupiter'] as const).map((body) => ({ site, body })),
+    ),
+  )(
+    'resumes at the named start without repeating or skipping a cycle for $body at $site.latitude',
+    async ({ body, site }) => {
+      const svc = getEphemerisService();
+      const label = `${body} at ${site.latitude}`;
+      const start = '2026-10-15T19:00:00Z';
+      const first = await call({ body, ...site, start, count: 40 });
+      const resume = resumeOf(first.out.notice);
+      expect(resume?.count, label).toBe(9);
+      const rest = await call({ body, ...site, ...resume });
+      expect(rest.out.notice, label).toBeUndefined();
+      const uncapped = svc.riseSet(
+        { kind: 'body', body },
+        { ...site, elevation: 0 },
+        new Date(start),
+        40,
+      );
+      expect([...first.out.events, ...rest.out.events].map(wireKey), label).toEqual(
+        uncapped.map(serviceKey),
+      );
+    },
+  );
 
-  it('re-slices corrected shallow crossings and polar nights through two continuation pages', async () => {
-    for (const input of [
-      { body: 'moon' as const, latitude: 68, longitude: 18.96, start: '2026-09-07T12:00:00Z' },
-      {
-        body: 'sun' as const,
-        latitude: -67.39,
-        longitude: -68.13,
-        start: '2027-06-22T06:34:32.666Z',
-      },
-    ]) {
+  it.each([
+    { body: 'moon' as const, latitude: 68, longitude: 18.96, start: '2026-09-07T12:00:00Z' },
+    {
+      body: 'sun' as const,
+      latitude: -67.39,
+      longitude: -68.13,
+      start: '2027-06-22T06:34:32.666Z',
+    },
+  ])(
+    're-slices corrected shallow crossings and polar nights through two continuation pages for $body',
+    async (input) => {
       const first = await call({ ...input, count: 65 });
       const second = await call({ ...input, ...resumeOf(first.out.notice) });
       const third = await call({ ...input, ...resumeOf(second.out.notice) });
@@ -460,8 +465,8 @@ describe('astronomy_get_rise_set — a count past the per-call cap', () => {
         whole.map(serviceKey),
       );
       for (const page of [first, second]) expect(allText(page.result)).toContain(page.out.notice!);
-    }
-  });
+    },
+  );
 
   it('retains the dipped horizon through two continuation pages', async () => {
     const input = {
@@ -631,14 +636,14 @@ describe('astronomy_get_rise_set — catalog stars', () => {
     expect(out.events).toHaveLength(1);
     const cycle = out.events[0]!;
     expect(cycle).toMatchObject({
-      rise_utc: '2026-11-05T07:10:47.470Z',
-      transit_utc: '2026-11-05T11:56:45.982Z',
-      set_utc: '2026-11-05T16:42:44.516Z',
-      rise_local: '2026-11-04T23:10:47-08:00',
-      transit_local: '2026-11-05T03:56:45-08:00',
-      set_local: '2026-11-05T08:42:44-08:00',
+      rise_utc: '2026-11-05T07:10:49.179Z',
+      transit_utc: '2026-11-05T11:56:44.958Z',
+      set_utc: '2026-11-05T16:42:40.760Z',
+      rise_local: '2026-11-04T23:10:49-08:00',
+      transit_local: '2026-11-05T03:56:44-08:00',
+      set_local: '2026-11-05T08:42:40-08:00',
     });
-    expect(Math.abs(cycle.transit_altitude_degrees! - 25.69)).toBeLessThan(0.01);
+    expect(Math.abs(cycle.transit_altitude_degrees! - 25.68)).toBeLessThan(0.01);
     expect('twilight' in cycle).toBe(false);
     expect('note' in cycle).toBe(false);
     expect('night_in_progress' in out).toBe(false);
@@ -1807,25 +1812,45 @@ describe('astronomy_find_events — a count past the per-call cap', () => {
     expect(rest.out.notice).toBeUndefined();
   });
 
-  it.each([
+  describe.each([
     ['lunar_eclipse', { event: 'lunar_eclipse' }],
     ['lunar_eclipse from 60° N, 60° E', { event: 'lunar_eclipse', latitude: 60, longitude: 60 }],
     ['global solar_eclipse', { event: 'solar_eclipse' }],
     ['solar_eclipse from 0°, 0°', { event: 'solar_eclipse', latitude: 0, longitude: 0 }],
     ['solar_eclipse from 30° S, 60° E', { event: 'solar_eclipse', latitude: -30, longitude: 60 }],
-  ] as const)(
-    'walks every page of %s from 1900 without repeating or skipping an eclipse',
-    async (_label, args) => {
-      const start = '1900-01-01T00:00:00Z';
-      const observer =
-        'latitude' in args
-          ? { latitude: args.latitude, longitude: args.longitude, elevation: 0 }
-          : undefined;
-      const uncapped = getEphemerisService().findEvents(args.event, {
+  ] as const)('%s from 1900', (_label, args) => {
+    const start = '1900-01-01T00:00:00Z';
+    const observer =
+      'latitude' in args
+        ? { latitude: args.latitude, longitude: args.longitude, elevation: 0 }
+        : undefined;
+    let uncapped: EventRecord[];
+    beforeAll(() => {
+      uncapped = getEphemerisService().findEvents(args.event, {
         start: new Date(start),
         count: 200,
         ...(observer ? { observer } : {}),
       });
+    });
+    it('pairs every local contact altitude with a bearing, including below the horizon', () => {
+      expect(uncapped.length).toBeGreaterThan(0);
+      for (const { contactAltitudesDegrees: alt, contactAzimuthsDegrees: az } of uncapped) {
+        if (!observer) {
+          expect(az).toBeUndefined();
+          continue;
+        }
+        if (!alt || !az) throw new Error('Missing local contact geometry');
+        expect(Object.keys(az).sort()).toEqual(Object.keys(alt).sort());
+        for (const phase of Object.keys(alt) as (keyof typeof alt)[]) {
+          if (alt[phase] === null) expect(az[phase]).toBeNull();
+          else {
+            expect(az[phase]).toBeGreaterThanOrEqual(0);
+            expect(az[phase]).toBeLessThan(360);
+          }
+        }
+      }
+    });
+    it('walks every page without repeating or skipping an eclipse', async () => {
       const served: FindEventsOutputType['events'] = [];
       let next: { start: string; count: number } | undefined = { start, count: 200 };
       let lastNotice: string | undefined;
@@ -1836,12 +1861,12 @@ describe('astronomy_find_events — a count past the per-call cap', () => {
         lastNotice = out.notice;
         next = resumeOf(out.notice);
       }
-      // The four solar walks past an observer end at 2100 with fewer than 200 eclipses.
+      // A local solar search exhausts the supported span before reaching 200 eclipses.
       if (uncapped.length === 200) expect(lastNotice).toBeUndefined();
       else expect(lastNotice).toMatch(/^The search reached the end of the supported span/);
       expectSameInstants(served, uncapped);
-    },
-  );
+    });
+  });
 
   it('resumes a page ending on the 2026 Geminids an hour on, at the 2026 Ursids', async () => {
     // Twenty maxima from the 2024 Leonids end on the 2026 Geminids; the Ursids follow 8.35

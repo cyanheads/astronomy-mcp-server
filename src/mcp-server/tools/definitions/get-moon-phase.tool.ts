@@ -8,6 +8,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { num, pct } from '@/mcp-server/tools/format-numbers.js';
+import { timezoneInput } from '@/mcp-server/tools/observer-inputs.js';
 import { getEphemerisService } from '@/services/ephemeris/ephemeris-service.js';
 import { PHASE_WINDOW_DEGREES } from '@/services/ephemeris/moon-phase-name.js';
 
@@ -24,7 +25,7 @@ export const MoonPhaseOutput = z.object({
     .string()
     .optional()
     .describe(
-      'The same instant in the observer-local timezone with offset, present only when a timezone was supplied.',
+      'The same instant in the observer-local timezone with offset, present only when an explicit or configured timezone applies.',
     ),
   phase_longitude_degrees: z
     .number()
@@ -45,15 +46,20 @@ export const MoonPhaseOutput = z.object({
           quarter: z
             .enum(['new', 'first_quarter', 'full', 'last_quarter'])
             .describe('Which quarter phase this entry is.'),
+          distance_km: z
+            .number()
+            .describe(
+              'Distance from Earth’s center to the Moon’s center at the exact quarter instant, in kilometers.',
+            ),
           time_utc: z.string().describe('Time of the quarter phase in ISO 8601 UTC.'),
           time_local: z
             .string()
             .optional()
             .describe(
-              'Time of the quarter phase in the observer-local timezone, present only when a timezone was supplied.',
+              'Time of the quarter phase in the observer-local timezone, present only when an explicit or configured timezone applies.',
             ),
         })
-        .describe('A single lunar quarter phase with its timestamp.'),
+        .describe('A single lunar quarter phase with its timestamp and geocentric distance.'),
     )
     .describe('The next four lunar quarter phases (new/first/full/last) in chronological order.'),
 });
@@ -63,7 +69,7 @@ export type MoonPhaseOutputType = z.infer<typeof MoonPhaseOutput>;
 export const getMoonPhaseTool = tool('astronomy_get_moon_phase', {
   title: 'astronomy-mcp-server: get moon phase',
   description:
-    'Report the Moon phase for an instant: illuminated fraction, phase name, synodic age in days since the new moon, phase longitude (the Moon–Sun ecliptic-longitude difference, 180° at full), and the next four quarter phases (new, first quarter, full, last quarter) with timestamps. Answers "what is the moon phase tonight" and "when is the next full moon" in one call without iteration. The time defaults to now; pass an IANA `timezone` to also receive observer-local timestamps. The phase is geocentric — no observer location is needed.',
+    'Report the Moon phase for an instant: illuminated fraction, phase name, synodic age in days since the new moon, phase longitude (the Moon–Sun ecliptic-longitude difference, 180° at full), and the next four quarter phases (new, first quarter, full, last quarter) with timestamps and geocentric distances in kilometers. Answers "what is the moon phase tonight" and "when is the next full moon" in one call without iteration. The time defaults to now; pass an IANA `timezone` to also receive observer-local timestamps. The phase is geocentric — no observer location is needed.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
   input: z.object({
     time: z
@@ -72,12 +78,7 @@ export const getMoonPhaseTool = tool('astronomy_get_moon_phase', {
       .describe(
         'Instant to evaluate as an ISO 8601 UTC string, e.g. "2024-12-15T00:00:00Z". Defaults to now. A value with no zone designator is read as UTC, not the local zone of the server process.',
       ),
-    timezone: z
-      .string()
-      .optional()
-      .describe(
-        'IANA timezone for localized output, e.g. "America/Los_Angeles". When omitted, output is UTC-only.',
-      ),
+    timezone: timezoneInput,
   }),
   output: MoonPhaseOutput,
   errors: [
@@ -111,7 +112,7 @@ export const getMoonPhaseTool = tool('astronomy_get_moon_phase', {
 
   handler(input, ctx) {
     const svc = getEphemerisService();
-    const timezone = svc.resolveTimezone(input.timezone ?? getServerConfig().defaultTimezone);
+    const timezone = svc.resolveTimezone(input.timezone || getServerConfig().defaultTimezone);
     const date = svc.resolveTime(input.time);
     const phase = svc.moonPhase(date, timezone);
 
@@ -128,6 +129,7 @@ export const getMoonPhaseTool = tool('astronomy_get_moon_phase', {
       age_days: phase.ageDays,
       next_quarters: phase.nextQuarters.map((q) => ({
         quarter: q.quarter,
+        distance_km: q.distanceKm,
         time_utc: q.timeUtc,
         ...(q.timeLocal ? { time_local: q.timeLocal } : {}),
       })),
@@ -146,7 +148,9 @@ export const getMoonPhaseTool = tool('astronomy_get_moon_phase', {
     lines.push('**Next quarters:**');
     for (const q of r.next_quarters) {
       const localPart = q.time_local ? ` (local ${q.time_local})` : '';
-      lines.push(`- ${QUARTER_LABEL[q.quarter]}: ${q.time_utc}${localPart}`);
+      lines.push(
+        `- ${QUARTER_LABEL[q.quarter]}: ${q.time_utc}${localPart} — ${num(q.distance_km, 0, ' km')}`,
+      );
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

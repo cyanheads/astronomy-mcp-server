@@ -1,6 +1,6 @@
 /**
  * @fileoverview astronomy_get_sky_position — apparent topocentric position of one
- *   solar-system body or named bright star for an observer and instant.
+ *   solar-system body, named bright star or fixed direction for an observer and instant.
  * @module mcp-server/tools/definitions/get-sky-position.tool
  */
 
@@ -8,16 +8,17 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { num, pct, sig } from '@/mcp-server/tools/format-numbers.js';
+import { invalidElevation, timezoneInput } from '@/mcp-server/tools/observer-inputs.js';
+import { positionTargetErrors, positionTargetInputs } from '@/mcp-server/tools/position-target.js';
 import { BODY_META } from '@/services/ephemeris/body-data.js';
 import { getEphemerisService } from '@/services/ephemeris/ephemeris-service.js';
-import { STAR_CATALOG } from '@/services/ephemeris/star-catalog.js';
-import { BODY_NAMES } from '@/services/ephemeris/types.js';
+import { isModeledElevation } from '@/services/ephemeris/observer-elevation.js';
 
 export const SkyPositionOutput = z.object({
   body: z
     .string()
     .describe(
-      'The body this position is for, or the catalog name of the star (e.g. "Sirius" for a `star` of "α CMa").',
+      'The body this position is for, the fixed J2000 coordinate label, or the catalog name of the star (e.g. "Sirius" for a `star` of "α CMa").',
     ),
   body_metadata: z
     .object({
@@ -27,14 +28,14 @@ export const SkyPositionOutput = z.object({
     })
     .optional()
     .describe(
-      'The body card also served at astronomy://body/{body}, copied here so a client without resource support can reach it. Present for the ten solar-system bodies; absent for a catalog star, which has no card.',
+      'The body card also served at astronomy://body/{body}, copied here so a client without resource support can reach it. Present for the ten solar-system bodies; absent for stars and fixed directions.',
     ),
   time_utc: z.string().describe('The instant of the observation in ISO 8601 UTC.'),
   time_local: z
     .string()
     .optional()
     .describe(
-      'The same instant in the observer-local timezone with offset, present only when a timezone was supplied.',
+      'The same instant in the observer-local timezone with offset, present only when an explicit or configured timezone applies.',
     ),
   equatorial: z
     .object({
@@ -42,7 +43,8 @@ export const SkyPositionOutput = z.object({
       dec_degrees: z.number().describe('Declination in degrees [-90,90], equator-of-date.'),
       distance_au: z
         .number()
-        .describe('Distance from the observer to the body in astronomical units.'),
+        .nullable()
+        .describe('Observer distance in astronomical units. Null for a fixed direction.'),
     })
     .describe(
       'Apparent equatorial coordinates, corrected for precession, nutation, parallax, and aberration.',
@@ -63,7 +65,7 @@ export const SkyPositionOutput = z.object({
       longitude_degrees: z.number().describe('Ecliptic longitude in degrees [0,360).'),
       latitude_degrees: z.number().describe('Ecliptic latitude in degrees [-90,90].'),
     })
-    .describe('Ecliptic-of-date coordinates of the body.'),
+    .describe('Apparent topocentric ecliptic-of-date coordinates of the body.'),
   magnitude: z
     .number()
     .nullable()
@@ -74,7 +76,7 @@ export const SkyPositionOutput = z.object({
     .number()
     .nullable()
     .describe(
-      'Apparent angular diameter of the disc in arcseconds. Null for point-source convention bodies.',
+      'Apparent disc diameter in arcseconds, equatorial for planets and excluding Saturn’s rings. Null for stars and fixed directions.',
     ),
   phase_angle_degrees: z
     .number()
@@ -84,6 +86,14 @@ export const SkyPositionOutput = z.object({
     .number()
     .nullable()
     .describe('Fraction of the disc illuminated, 0 to 1. Null when not applicable.'),
+  moon_separation_degrees: z
+    .number()
+    .min(0)
+    .max(180)
+    .optional()
+    .describe(
+      'Apparent topocentric angle in degrees to the center of the Moon, before refraction. Absent for the Moon itself. See illuminated_fraction on the Moon for its lit fraction.',
+    ),
   sun_elongation_degrees: z
     .number()
     .describe(
@@ -102,19 +112,10 @@ export type SkyPositionOutputType = z.infer<typeof SkyPositionOutput>;
 export const getSkyPositionTool = tool('astronomy_get_sky_position', {
   title: 'astronomy-mcp-server: get sky position',
   description:
-    'Compute the apparent topocentric position of one solar-system body (sun, moon, mercury through neptune, pluto) or a named bright star for an observer location and instant. Returns equatorial (RA/Dec), refraction-corrected horizontal (altitude/azimuth), and ecliptic coordinates, plus distance, apparent magnitude, angular diameter, phase angle, illuminated fraction, angular distance from the Sun, and the constellation it falls in. For a solar-system body it also returns that body card — classification, mean radius, naked-eye visibility — the same values served at astronomy://body/{body}, so a client without resource support does not need a second surface to reach them; a catalog star has no card and the field is absent. Positions are parallax- and aberration-corrected for the given observer; default elevation is 0 m and the default time is now. Supply `star` (e.g. "Sirius", "Polaris") instead of `body` to target a catalog star; `body` is ignored when `star` is set. Pass an IANA `timezone` to also receive the observer-local time. This server does not geocode — resolve a place name to latitude/longitude upstream first.',
+    'Compute the apparent topocentric position of one solar-system body (sun, moon, mercury through neptune, pluto), a named bright star or a fixed J2000 direction (ra_hours and dec_degrees) for an observer location and instant. Returns equatorial (RA/Dec), refraction-corrected horizontal (altitude/azimuth), and ecliptic coordinates, plus distance, apparent magnitude, angular diameter, phase angle, illuminated fraction, angular distances from the Sun and Moon, and the constellation it falls in. For a solar-system body it also returns that body card — classification, mean radius, naked-eye visibility — the same values served at astronomy://body/{body}, so a client without resource support does not need a second surface to reach them; stars and fixed directions have no card. Positions are parallax- and aberration-corrected for the given observer; default elevation is 0 m and the default time is now. Supply `star` (e.g. "Sirius", "Polaris") instead of `body` to target a catalog star; `body` is ignored when `star` is set. Pass an IANA `timezone` to also receive the observer-local time. This server does not geocode — resolve a place name to latitude/longitude upstream first.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
   input: z.object({
-    body: z
-      .enum(BODY_NAMES)
-      .optional()
-      .describe('Solar-system body to locate. Omit when targeting a named star via `star`.'),
-    star: z
-      .string()
-      .optional()
-      .describe(
-        `Named star to locate, from a bundled catalog of ${STAR_CATALOG.length} stars — about 30 of the brightest naked-eye stars plus Polaris, not an arbitrary star. Accepts a common name or Bayer designation, with the Greek letter spelled out or as a symbol and the constellation as its genitive or IAU abbreviation (e.g. "Sirius", "Alpha Centauri", "α CMa"). A name outside the catalog fails with the full list of catalog stars. Takes precedence over \`body\`.`,
-      ),
+    ...positionTargetInputs,
     latitude: z
       .number()
       .min(-90)
@@ -128,22 +129,20 @@ export const getSkyPositionTool = tool('astronomy_get_sky_position', {
     elevation: z
       .number()
       .default(0)
-      .describe('Observer elevation in meters above sea level. Default 0.'),
+      .describe(
+        'Observer elevation in meters above sea level. Use -500 through 100000. Default 0.',
+      ),
     time: z
       .string()
       .optional()
       .describe(
         'Instant of observation as an ISO 8601 UTC string, e.g. "2024-04-08T18:00:00Z". Defaults to now. A value with no zone designator is read as UTC, not the local zone of the server process.',
       ),
-    timezone: z
-      .string()
-      .optional()
-      .describe(
-        'IANA timezone for localized output, e.g. "America/Los_Angeles". When omitted, output is UTC-only.',
-      ),
+    timezone: timezoneInput,
   }),
   output: SkyPositionOutput,
   errors: [
+    invalidElevation,
     {
       reason: 'invalid_time',
       code: JsonRpcErrorCode.InvalidParams,
@@ -179,17 +178,13 @@ export const getSkyPositionTool = tool('astronomy_get_sky_position', {
         'Pick a star from the catalog this error lists, by common name or Bayer designation (e.g. "Sirius", "Alpha CMa", "α Canis Majoris"). A star outside the catalog cannot be located.',
       thrownBy: 'service',
     },
-    {
-      reason: 'body_required',
-      code: JsonRpcErrorCode.InvalidParams,
-      when: 'Neither a `body` nor a `star` was supplied.',
-      recovery: 'Provide a solar-system body via `body` or a star name via `star`.',
-    },
+    ...positionTargetErrors,
   ],
 
   handler(input, ctx) {
     const svc = getEphemerisService();
-    const timezone = svc.resolveTimezone(input.timezone ?? getServerConfig().defaultTimezone);
+    if (!isModeledElevation(input.elevation)) throw ctx.fail('invalid_elevation');
+    const timezone = svc.resolveTimezone(input.timezone || getServerConfig().defaultTimezone);
     const date = svc.resolveTime(input.time);
     const observer = {
       latitude: input.latitude,
@@ -197,15 +192,9 @@ export const getSkyPositionTool = tool('astronomy_get_sky_position', {
       elevation: input.elevation,
     };
 
-    let pos: ReturnType<typeof svc.position>;
-    if (input.star && input.star.trim().length > 0) {
-      const target = svc.resolveStarTarget(input.star);
-      pos = svc.position({ kind: 'star', star: target }, observer, date, timezone);
-    } else if (input.body) {
-      pos = svc.position({ kind: 'body', body: input.body }, observer, date, timezone);
-    } else {
-      throw ctx.fail('body_required');
-    }
+    const target = svc.resolveTarget(input);
+    if (!target) throw ctx.fail('body_required');
+    const pos = svc.position(target, observer, date, timezone);
 
     ctx.log.info('Computed sky position', {
       body: pos.body,
@@ -221,11 +210,7 @@ export const getSkyPositionTool = tool('astronomy_get_sky_position', {
 function toOutput(
   pos: ReturnType<ReturnType<typeof getEphemerisService>['position']>,
 ): SkyPositionOutputType {
-  /**
-   * `pos.body` echoes the request: a body key for a solar-system target, a catalog star
-   * name otherwise. Only the former has a card, so the lookup is also the discriminator —
-   * a star yields no metadata rather than a fabricated one.
-   */
+  // Only a solar-system target has a body card.
   const card = BODY_META[pos.body as keyof typeof BODY_META];
   return {
     body: pos.body,
@@ -258,6 +243,9 @@ function toOutput(
     angular_diameter_arcsec: pos.angularDiameterArcsec,
     phase_angle_degrees: pos.phaseAngleDegrees,
     illuminated_fraction: pos.illuminatedFraction,
+    ...(pos.moonSeparationDegrees !== undefined
+      ? { moon_separation_degrees: pos.moonSeparationDegrees }
+      : {}),
     sun_elongation_degrees: pos.sunElongationDegrees,
     constellation: pos.constellation,
   };
@@ -270,7 +258,7 @@ export function formatPosition(r: SkyPositionOutputType): string {
   lines.push(`**Time (UTC):** ${r.time_utc}`);
   if (r.time_local) lines.push(`**Time (local):** ${r.time_local}`);
   lines.push(
-    `**Equatorial:** RA ${num(r.equatorial.ra_hours, 4, ' h')}, Dec ${num(r.equatorial.dec_degrees, 4, '°')}, dist ${sig(r.equatorial.distance_au, 6, ' AU')}`,
+    `**Equatorial:** RA ${num(r.equatorial.ra_hours, 4, ' h')}, Dec ${num(r.equatorial.dec_degrees, 4, '°')}, dist ${r.equatorial.distance_au === null ? 'unavailable' : sig(r.equatorial.distance_au, 6, ' AU')}`,
   );
   lines.push(
     `**Horizontal:** altitude ${num(r.horizontal.altitude_degrees, 2, '°')}, azimuth ${num(r.horizontal.azimuth_degrees, 2, '°')} (${r.horizontal.above_horizon ? 'above' : 'below'} horizon)`,
@@ -288,6 +276,8 @@ export function formatPosition(r: SkyPositionOutputType): string {
   lines.push(
     `**Illuminated fraction:** ${r.illuminated_fraction === null ? 'unavailable' : pct(r.illuminated_fraction, 1)}`,
   );
+  if (r.moon_separation_degrees !== undefined)
+    lines.push(`**Moon separation:** ${num(r.moon_separation_degrees, 2, '°')}`);
   lines.push(`**Sun elongation:** ${num(r.sun_elongation_degrees, 1, '°')}`);
   lines.push(`**Constellation:** ${r.constellation.name} (${r.constellation.abbreviation})`);
   if (r.body_metadata) {

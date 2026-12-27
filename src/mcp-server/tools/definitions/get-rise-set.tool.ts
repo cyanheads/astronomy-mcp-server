@@ -1,6 +1,6 @@
 /**
  * @fileoverview astronomy_get_rise_set — rise, set, and culmination times for a
- *   solar-system body or a bundled catalog star at a location, plus the Sun's three
+ *   solar-system body, catalog star or fixed direction at a location, plus the Sun's three
  *   twilight pairs per cycle and for the night under way at the start. Handles
  *   circumpolar / never-rises cases as null fields with an explanatory note. Serves at
  *   most `RISE_SET_PER_CALL` cycles per call and names the exact `start` and `count` that
@@ -11,10 +11,11 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
-import { num } from '@/mcp-server/tools/format-numbers.js';
+import { num, pct } from '@/mcp-server/tools/format-numbers.js';
+import { timezoneInput } from '@/mcp-server/tools/observer-inputs.js';
+import { positionTargetErrors, positionTargetInputs } from '@/mcp-server/tools/position-target.js';
 import { getEphemerisService, SUPPORTED_SPAN } from '@/services/ephemeris/ephemeris-service.js';
-import { STAR_CATALOG } from '@/services/ephemeris/star-catalog.js';
-import { BODY_NAMES, type TwilightPair, type TwilightSet } from '@/services/ephemeris/types.js';
+import type { TwilightPair, TwilightSet } from '@/services/ephemeris/types.js';
 
 /** Cycles computed per call; a larger `count` is served this many with a resume notice. */
 const RISE_SET_PER_CALL = 31;
@@ -59,14 +60,14 @@ const TwilightPairSchema = z.object({
     .nullable()
     .optional()
     .describe(
-      'Dawn in observer-local time — the morning that ends the night — present only when a timezone was supplied.',
+      'Dawn in observer-local time — the morning that ends the night — present only when an explicit or configured timezone applies.',
     ),
   dusk_local: z
     .string()
     .nullable()
     .optional()
     .describe(
-      'Dusk in observer-local time — the evening that begins the night — present only when a timezone was supplied.',
+      'Dusk in observer-local time — the evening that begins the night — present only when an explicit or configured timezone applies.',
     ),
 });
 
@@ -84,7 +85,7 @@ export const RiseSetOutput = z.object({
   body: z
     .string()
     .describe(
-      'The body these rise/set cycles are for: the requested `body`, or the catalog name a `star` resolved to (e.g. "Sirius" for "α CMa").',
+      'The body these rise/set cycles are for: the requested `body`, a fixed J2000 coordinate label, or the catalog name a `star` resolved to (e.g. "Sirius" for "α CMa").',
     ),
   events: z
     .array(
@@ -112,23 +113,51 @@ export const RiseSetOutput = z.object({
             .number()
             .nullable()
             .describe('Maximum altitude in degrees at culmination, or null when not found.'),
+          transit_magnitude: z
+            .number()
+            .nullable()
+            .optional()
+            .describe(
+              'Apparent visual magnitude of a planet, Pluto or the Moon at transit. Null without a transit.',
+            ),
+          transit_angular_diameter_arcsec: z
+            .number()
+            .nullable()
+            .optional()
+            .describe(
+              'Apparent disc diameter in arcseconds at transit for planets, Pluto and the Moon. Equatorial for planets, excluding rings. Null without a transit.',
+            ),
+          transit_moon_separation_degrees: z
+            .number()
+            .nullable()
+            .optional()
+            .describe(
+              'Topocentric angular separation from the Moon in degrees at transit, before refraction. Absent for the Sun and Moon. Null without a transit.',
+            ),
+          transit_moon_illuminated_fraction: z
+            .number()
+            .nullable()
+            .optional()
+            .describe(
+              'Lit fraction of the Moon from 0 to 1 at transit. Absent for the Sun. Null without a transit.',
+            ),
           rise_local: z
             .string()
             .optional()
             .describe(
-              'Rise time in observer-local time, present only when a timezone was supplied.',
+              'Rise time in observer-local time, present only when an explicit or configured timezone applies.',
             ),
           set_local: z
             .string()
             .optional()
             .describe(
-              'Set time in observer-local time, present only when a timezone was supplied.',
+              'Set time in observer-local time, present only when an explicit or configured timezone applies.',
             ),
           transit_local: z
             .string()
             .optional()
             .describe(
-              'Culmination time in observer-local time, present only when a timezone was supplied.',
+              'Culmination time in observer-local time, present only when an explicit or configured timezone applies.',
             ),
           twilight: TwilightSetSchema.optional().describe(
             "The three twilight pairs, present only when body is \"sun\". Each pair spans one night: dusk is the evening of this cycle's set — or, in a cycle with no set, the evening after its culmination — and dawn is the following morning, so a cycle's dawn falls a day after its rise. Each is searched only up to the start of the next cycle's day (its sunrise, or its culmination when it has no rise), so an absent crossing is null. A first cycle with no rise, set, or transit is the rest of the day the search started in, inside or at the edge of a polar night; its pairs can include times before `start` that have passed. The dawn before a given sunrise is in the previous cycle's pair; when the first cycle's day begins after `start`, its preceding night is in `night_in_progress`, including polar nights without a sunset.",
@@ -153,21 +182,10 @@ export type RiseSetOutputType = z.infer<typeof RiseSetOutput>;
 export const getRiseSetTool = tool('astronomy_get_rise_set', {
   title: 'astronomy-mcp-server: get rise/set times',
   description:
-    "Compute rise, set, and culmination (transit) times and maximum transit altitude for a solar-system body or a named bright star at an observer location. Searches forward from `start` (default now) for `count` daily cycles (default 1), including days without crossings. For the Sun, each cycle carries civil −6°, nautical −12°, and astronomical −18° twilight: dusk after its set or culmination, then dawn before the next day begins. A crossing absent from that night is null. When the Sun is down and the first cycle's day begins after `start`, `night_in_progress` carries the preceding night, including polar nights without a sunset and times before `start` that have passed. A first cycle beginning after the culmination of a dark day instead carries that night itself, with rise, set, and transit null. When a body is already up, the partial first cycle has null rise and the imminent set; no set precedes its own rise. Circumpolar and never-rises cycles have null crossings and explanatory notes. At most 31 cycles are served per call; a count up to 366 returns the first 31 with a notice naming the exact `start` and `count` for the rest, or saying no continuation exists past 2100. A continuation may repeat the preceding night in `night_in_progress`, while cycles continue without overlap. Supply `star` (e.g. Sirius, Polaris) instead of `body` to target a catalog star; `body` is ignored when `star` is set. Default elevation is 0 m; pass an IANA `timezone` for local output. Resolve coordinates upstream; this server does not geocode.",
+    "Compute rise, set, and culmination (transit) times and maximum transit altitude for a solar-system body, named bright star or fixed J2000 direction (ra_hours and dec_degrees) at an observer location. Includes magnitude, disc size, Moon separation and lunar illumination at transit where applicable. Searches forward from `start` (default now) for `count` daily cycles (default 1), including days without crossings. For the Sun, each cycle carries civil −6°, nautical −12°, and astronomical −18° twilight: dusk after its set or culmination, then dawn before the next day begins. A crossing absent from that night is null. When the Sun is down and the first cycle's day begins after `start`, `night_in_progress` carries the preceding night, including polar nights without a sunset and times before `start` that have passed. A first cycle beginning after the culmination of a dark day instead carries that night itself, with rise, set, and transit null. When a body is already up, the partial first cycle has null rise and the imminent set; no set precedes its own rise. Circumpolar and never-rises cycles have null crossings and explanatory notes. At most 31 cycles are served per call; a count up to 366 returns the first 31 with a notice naming the exact `start` and `count` for the rest, or saying no continuation exists past 2100. A continuation may repeat the preceding night in `night_in_progress`, while cycles continue without overlap. Supply `star` (e.g. Sirius, Polaris) instead of `body` to target a catalog star; `body` is ignored when `star` is set. Default elevation is 0 m; pass an IANA `timezone` for local output. Resolve coordinates upstream; this server does not geocode.",
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
   input: z.object({
-    body: z
-      .enum(BODY_NAMES)
-      .optional()
-      .describe(
-        'Solar-system body to compute rise/set for. Omit when targeting a named star via `star`. Twilight is included only for "sun".',
-      ),
-    star: z
-      .string()
-      .optional()
-      .describe(
-        `Named star to compute rise/set for, from a bundled catalog of ${STAR_CATALOG.length} stars — about 30 of the brightest naked-eye stars plus Polaris, not an arbitrary star. Accepts a common name or Bayer designation, with the Greek letter spelled out or as a symbol and the constellation as its genitive or IAU abbreviation (e.g. "Sirius", "Alpha Centauri", "α CMa"). A name outside the catalog fails with the full list of catalog stars. Takes precedence over \`body\`; a star's cycles carry no twilight.`,
-      ),
+    ...positionTargetInputs,
     latitude: z
       .number()
       .min(-90)
@@ -204,14 +222,9 @@ export const getRiseSetTool = tool('astronomy_get_rise_set', {
       .max(RISE_SET_COUNT_CEILING)
       .default(1)
       .describe(
-        `Number of forward rise/set cycles to return. Default 1. At most ${RISE_SET_PER_CALL} are computed per call; a count up to ${RISE_SET_COUNT_CEILING} returns the first ${RISE_SET_PER_CALL} with a notice naming the \`start\` and \`count\` that continue the series.`,
+        `Number of forward rise/set cycles to return. Default 1. At most ${RISE_SET_PER_CALL} are computed per call. For a larger count up to ${RISE_SET_COUNT_CEILING}, a notice gives the next start and count or explains that the search reached the end of 2100.`,
       ),
-    timezone: z
-      .string()
-      .optional()
-      .describe(
-        'IANA timezone for localized output, e.g. "America/Los_Angeles". When omitted, output is UTC-only.',
-      ),
+    timezone: timezoneInput,
   }),
   output: RiseSetOutput,
   enrichment: {
@@ -273,17 +286,12 @@ export const getRiseSetTool = tool('astronomy_get_rise_set', {
         'Use meters for elevation and height_above_horizon. Set the height to the nonnegative difference between observer and terrain elevations, keep terrain between -500 and 100,000 m, and lower extreme observer elevations.',
       thrownBy: 'service',
     },
-    {
-      reason: 'body_required',
-      code: JsonRpcErrorCode.InvalidParams,
-      when: 'Neither a `body` nor a `star` was supplied.',
-      recovery: 'Provide a solar-system body via `body` or a star name via `star`.',
-    },
+    ...positionTargetErrors,
   ],
 
   handler(input, ctx) {
     const svc = getEphemerisService();
-    const timezone = svc.resolveTimezone(input.timezone ?? getServerConfig().defaultTimezone);
+    const timezone = svc.resolveTimezone(input.timezone || getServerConfig().defaultTimezone);
     const start = svc.resolveTime(input.start);
     const observer = {
       latitude: input.latitude,
@@ -292,19 +300,8 @@ export const getRiseSetTool = tool('astronomy_get_rise_set', {
       heightAboveHorizon: input.height_above_horizon,
     };
 
-    /**
-     * A non-blank `star` wins over `body`, as on astronomy_get_sky_position. Its DefineStar slot
-     * is loaded here, in the synchronous call that searches it: the slots are shared module
-     * state, so a star resolved ahead of this call could have been overwritten since.
-     */
-    let target: Parameters<typeof svc.riseSetSearch>[0];
-    if (input.star && input.star.trim().length > 0) {
-      target = { kind: 'star', star: svc.resolveStarTarget(input.star) };
-    } else if (input.body) {
-      target = { kind: 'body', body: input.body };
-    } else {
-      throw ctx.fail('body_required');
-    }
+    const target = svc.resolveTarget(input);
+    if (!target) throw ctx.fail('body_required');
 
     const served = Math.min(input.count, RISE_SET_PER_CALL);
     const { body, events, nightInProgress, resumeAt } = svc.riseSetSearch(
@@ -345,6 +342,16 @@ export const getRiseSetTool = tool('astronomy_get_rise_set', {
         set_utc: e.setUtc,
         transit_utc: e.transitUtc,
         transit_altitude_degrees: e.transitAltitudeDegrees,
+        ...(e.transitMagnitude !== undefined ? { transit_magnitude: e.transitMagnitude } : {}),
+        ...(e.transitAngularDiameterArcsec !== undefined
+          ? { transit_angular_diameter_arcsec: e.transitAngularDiameterArcsec }
+          : {}),
+        ...(e.transitMoonSeparationDegrees !== undefined
+          ? { transit_moon_separation_degrees: e.transitMoonSeparationDegrees }
+          : {}),
+        ...(e.transitMoonIlluminatedFraction !== undefined
+          ? { transit_moon_illuminated_fraction: e.transitMoonIlluminatedFraction }
+          : {}),
         ...(e.riseLocal ? { rise_local: e.riseLocal } : {}),
         ...(e.setLocal ? { set_local: e.setLocal } : {}),
         ...(e.transitLocal ? { transit_local: e.transitLocal } : {}),
@@ -385,9 +392,26 @@ export const getRiseSetTool = tool('astronomy_get_rise_set', {
         e.transit_altitude_degrees === null
           ? ''
           : `, max alt ${num(e.transit_altitude_degrees, 1, '°')}`;
-      lines.push(
+      const parts = [
         `${i + 1}. Rise ${stamp(e.rise_utc, e.rise_local)} · Set ${stamp(e.set_utc, e.set_local)} · Transit ${stamp(e.transit_utc, e.transit_local)}${alt}`,
-      );
+      ];
+      if (e.transit_magnitude !== undefined)
+        parts.push(
+          `mag ${e.transit_magnitude === null ? 'unavailable' : num(e.transit_magnitude, 2)}`,
+        );
+      if (e.transit_angular_diameter_arcsec !== undefined)
+        parts.push(
+          `diameter ${e.transit_angular_diameter_arcsec === null ? 'unavailable' : num(e.transit_angular_diameter_arcsec, 2, '″')}`,
+        );
+      if (e.transit_moon_separation_degrees !== undefined)
+        parts.push(
+          `Moon separation ${e.transit_moon_separation_degrees === null ? 'unavailable' : num(e.transit_moon_separation_degrees, 2, '°')}`,
+        );
+      if (e.transit_moon_illuminated_fraction !== undefined)
+        parts.push(
+          `Moon lit ${e.transit_moon_illuminated_fraction === null ? 'unavailable' : pct(e.transit_moon_illuminated_fraction, 1)}`,
+        );
+      lines.push(parts.join(' · '));
       if (e.note) lines.push(`   ${e.note}`);
       if (e.twilight) lines.push(...twilightLines(e.twilight));
     });

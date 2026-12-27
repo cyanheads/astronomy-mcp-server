@@ -18,20 +18,22 @@ import {
   type AstroTime,
   Body,
   Constellation,
-  DefineStar,
   type EclipseEvent,
-  Ecliptic,
   Equator,
   EquatorFromVector,
+  type EquatorialCoordinates,
+  GeoMoon,
   GeoVector,
   HelioVector,
   Horizon,
   type HourAngleEvent,
   Illumination,
+  KM_PER_AU,
   type LocalSolarEclipseInfo,
   type LunarEclipseInfo,
   MakeTime,
   MoonPhase,
+  type MoonQuarter,
   NextGlobalSolarEclipse,
   NextLocalSolarEclipse,
   NextLunarApsis,
@@ -41,6 +43,7 @@ import {
   Observer,
   PairLongitude,
   RotateVector,
+  Rotation_EQD_ECT,
   Rotation_EQJ_ECL,
   Rotation_EQJ_EQD,
   Search,
@@ -56,15 +59,30 @@ import {
   SearchPlanetApsis,
   SearchRelativeLongitude,
   Seasons,
+  SphereFromVector,
   Spherical,
   VectorFromSphere,
 } from 'astronomy-engine';
 import { BODY_META } from './body-data.js';
 import { parseIsoInstant } from './iso-time.js';
-import { findShower, METEOR_SHOWERS, type MeteorShower } from './meteor-showers.js';
+import {
+  findShower,
+  IMO_CALENDAR_EDITION,
+  METEOR_SHOWERS,
+  type MeteorShower,
+} from './meteor-showers.js';
 import { phaseNameFromLongitude } from './moon-phase-name.js';
 import { riseSetHorizon } from './rise-set-horizon.js';
 import { CONSTELLATION_GENITIVES, GREEK_LETTERS, STAR_CATALOG } from './star-catalog.js';
+import {
+  BODY_ENUM,
+  loadTarget,
+  type NamedTarget,
+  observeTarget,
+  type PositionTarget,
+  targetLabel,
+  transitMeasurements,
+} from './target-observation.js';
 import type {
   BodyName,
   CatalogStar,
@@ -100,9 +118,6 @@ const SPAN_END = new Date(Date.UTC(SUPPORTED_SPAN.lastYear + 1, 0, 1));
 
 /** Whether an event instant falls inside the supported span. */
 const withinSpan = (date: Date): boolean => date < SPAN_END;
-
-/** Kilometers per astronomical unit (astronomy-engine's KM_PER_AU). */
-const KM_PER_AU = 149597870.69098932;
 
 /** Minutes per day, for turning the engine's semi-durations into day offsets. */
 const MINUTES_PER_DAY = 1440;
@@ -213,21 +228,6 @@ const PAIR_SCAN_MIN_STEP_DAYS = 1;
 const isPairBody = (body: EventBodyName): body is PairBodyName =>
   Object.hasOwn(MAX_LONGITUDE_RATE_DEG_PER_DAY, body);
 
-/** Map a wire body name to the engine's Body enum. */
-const BODY_ENUM: Record<EventBodyName, Body> = {
-  sun: Body.Sun,
-  moon: Body.Moon,
-  earth: Body.Earth,
-  mercury: Body.Mercury,
-  venus: Body.Venus,
-  mars: Body.Mars,
-  jupiter: Body.Jupiter,
-  saturn: Body.Saturn,
-  uranus: Body.Uranus,
-  neptune: Body.Neptune,
-  pluto: Body.Pluto,
-};
-
 /** The eight DefineStar slots the engine exposes for user-defined stars. */
 const STAR_SLOTS: Body[] = [
   Body.Star1,
@@ -239,15 +239,6 @@ const STAR_SLOTS: Body[] = [
   Body.Star7,
   Body.Star8,
 ];
-
-/** Options for the position computation when targeting a catalog star. */
-interface StarTarget {
-  meta: CatalogStar;
-  slot: Body;
-}
-
-/** What the rise/set searches target — the solar-system body or slotted star `position()` takes. */
-type RiseSetTarget = Parameters<EphemerisService['position']>[0];
 
 export class EphemerisService {
   /** Lower-cased common name → catalog entry, built once at construction. */
@@ -304,16 +295,24 @@ export class EphemerisService {
     return date;
   }
 
-  /**
-   * Validate an IANA timezone (or fall back to undefined). Throws `invalidParams`
-   * with reason `invalid_timezone` when the zone is unknown to the runtime.
-   */
+  /** Reuse one zone across a result page without retaining arbitrary caller-supplied keys. */
+  private localZone?: { name: string; formatter: Intl.DateTimeFormat };
+
+  private zoneFormatter(timeZone: string): Intl.DateTimeFormat {
+    if (this.localZone?.name === timeZone) return this.localZone.formatter;
+    const formatter = new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' });
+    this.localZone = { name: timeZone, formatter };
+    return formatter;
+  }
+
+  /** Validate before contacting a provider or doing a search that could return no rows. */
   resolveTimezone(timezone?: string): string | undefined {
     if (!timezone) return;
     try {
-      new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+      this.zoneFormatter(timezone);
       return timezone;
-    } catch {
+    } catch (cause) {
+      if (!(cause instanceof RangeError)) throw cause;
       throw invalidParams(
         `Unknown timezone "${timezone}". Use an IANA zone, e.g. America/Los_Angeles.`,
         {
@@ -324,46 +323,33 @@ export class EphemerisService {
     }
   }
 
-  /** Format a Date as an ISO 8601 string carrying the observer-local offset. */
-  formatLocal(date: Date, timezone: string): string {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }).formatToParts(date);
-    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
-    let hour = get('hour');
-    if (hour === '24') hour = '00';
-    const local = `${get('year')}-${get('month')}-${get('day')}T${hour}:${get('minute')}:${get('second')}`;
-    const offset = this.tzOffset(date, timezone);
-    return `${local}${offset}`;
-  }
-
-  /** Compute the signed UTC offset string (e.g. "-07:00") for a zone at an instant. */
-  private tzOffset(date: Date, timezone: string): string {
-    const dtf = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      timeZoneName: 'longOffset',
-    });
-    const name = dtf.formatToParts(date).find((p) => p.type === 'timeZoneName')?.value;
-    if (name && /GMT[+-]/.test(name)) {
-      const raw = name.replace('GMT', '');
-      if (raw === '' || raw === '+0') return '+00:00';
-      // Normalize "GMT-7" → "-07:00", "GMT-07:00" stays.
-      const match = raw.match(/^([+-])(\d{1,2})(?::?(\d{2}))?$/);
-      if (match?.[1] && match[2]) {
-        const sign = match[1];
-        const hh = match[2].padStart(2, '0');
-        const mm = match[3] ?? '00';
-        return `${sign}${hh}:${mm}`;
-      }
+  /**
+   * RFC 3339 §5.8: for a historical offset with seconds, shift the clock by the
+   * same rounded minutes as the suffix. Horizons rows can carry fractional seconds.
+   */
+  formatLocal(
+    date: Date,
+    timezone: string,
+    precision: 'seconds' | 'milliseconds' = 'seconds',
+  ): string {
+    const zone = this.zoneFormatter(timezone)
+      .formatToParts(date)
+      .find((part) => part.type === 'timeZoneName')?.value;
+    let offset = 0;
+    if (zone !== 'GMT') {
+      const parts = zone?.match(/^GMT([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/);
+      if (!parts) throw new Error(`Cannot interpret the UTC offset for ${timezone}.`);
+      const minutes = Number(parts[2]) * 60 + Number(parts[3]) + Number(parts[4] ?? 0) / 60;
+      offset = Math.round(minutes) * (parts[1] === '-' ? -1 : 1);
     }
-    return '+00:00';
+    const shifted = new Date(date.getTime() + offset * 60_000).toISOString();
+    const clock = shifted.slice(
+      0,
+      precision === 'milliseconds' && date.getUTCMilliseconds() ? -1 : -5,
+    );
+    const hours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0');
+    const minutes = String(Math.abs(offset) % 60).padStart(2, '0');
+    return `${clock}${offset < 0 ? '-' : '+'}${hours}:${minutes}`;
   }
 
   // ---- Star resolution -----------------------------------------------------
@@ -376,7 +362,10 @@ export class EphemerisService {
    * `star_not_found` listing every catalog star, in the message and as `catalog_stars`.
    */
   lookupStar(name: string): CatalogStar {
-    const words = name.trim().toLowerCase().split(/\s+/);
+    const words = name
+      .toLowerCase()
+      .split(/[\s_-]+/)
+      .filter(Boolean);
     const hit =
       this.starIndex.get(words.join(' ')) ?? this.designationIndex.get(canonicalDesignation(words));
     if (!hit) {
@@ -395,82 +384,78 @@ export class EphemerisService {
     return hit;
   }
 
-  /** Allocate a DefineStar slot for one star and load its J2000 coordinates. */
-  private defineStarTarget(star: CatalogStar, slotIndex = 0): StarTarget {
-    const slot = STAR_SLOTS[slotIndex % STAR_SLOTS.length] ?? Body.Star1;
-    DefineStar(slot, star.raHours, star.decDegrees, star.distanceLightYears);
-    return { slot, meta: star };
+  /** Coordinates are exclusive even when a named target would otherwise take precedence. */
+  resolveTarget(input: {
+    body?: BodyName | undefined;
+    star?: string | undefined;
+    ra_hours?: number | undefined;
+    dec_degrees?: number | undefined;
+  }): PositionTarget | undefined {
+    const { body, star, ra_hours: raHours, dec_degrees: decDegrees } = input;
+    if (raHours !== undefined || decDegrees !== undefined) {
+      if (body || star?.trim()) {
+        throw invalidParams('Coordinates cannot be combined with a body or star.', {
+          reason: 'conflicting_target',
+        });
+      }
+      if (raHours === undefined || decDegrees === undefined) {
+        throw invalidParams('A fixed J2000 target requires both ra_hours and dec_degrees.', {
+          reason: 'incomplete_coordinates',
+        });
+      }
+      return { kind: 'fixed', raHours, decDegrees };
+    }
+    if (star?.trim()) return { kind: 'star', star: this.resolveStarTarget(star) };
+    return body ? { kind: 'body', body } : undefined;
   }
 
-  // ---- Core position -------------------------------------------------------
-
-  /**
-   * Apparent topocentric position of a body (or catalog star) at one instant.
-   * `bodyOrStar` is a BodyName for solar-system bodies, or a StarTarget when the
-   * caller resolved a catalog star into a DefineStar slot.
-   */
+  /** Apparent topocentric position. Only a free direction lacks a distance. */
   position(
-    target: { kind: 'body'; body: BodyName } | { kind: 'star'; star: StarTarget },
+    target: NamedTarget,
     observer: ObserverInput,
     date: Date,
     timezone?: string,
+    moon?: EquatorialCoordinates,
+  ): SkyPosition<number>;
+  position(
+    target: PositionTarget,
+    observer: ObserverInput,
+    date: Date,
+    timezone?: string,
+  ): SkyPosition;
+  position(
+    target: PositionTarget,
+    observer: ObserverInput,
+    date: Date,
+    timezone?: string,
+    moon?: EquatorialCoordinates,
   ): SkyPosition {
     const obs = this.toObserver(observer);
     const time = MakeTime(date);
-    const engineBody = target.kind === 'body' ? BODY_ENUM[target.body] : target.star.slot;
-    const label = target.kind === 'body' ? target.body : target.star.meta.name;
-
-    const eq = Equator(engineBody, time, obs, true, true);
+    const { body, eq, ...measurements } = observeTarget(target, obs, time, moon);
     const hor = Horizon(time, obs, eq.ra, eq.dec, 'normal');
-    // Constellation and ecliptic conversion expect J2000 (EQJ) coordinates.
-    const eqj = Equator(engineBody, time, obs, false, false);
+    // The IAU boundaries use an unaberrated direction. Ecliptic and equatorial
+    // output instead describe the same apparent direction in two frames.
+    const eqj = Equator(body, time, obs, false, false);
     const con = Constellation(eqj.ra, eqj.dec);
-    const ecl = Ecliptic(eqj.vec);
-
-    let magnitude: number | null = null;
-    let angularDiameter: number | null = null;
-    let phaseAngle: number | null = null;
-    let illuminated: number | null = null;
-
-    if (target.kind === 'body') {
-      const radiusKm = BODY_META[target.body].meanRadiusKm;
-      angularDiameter = angularDiameterArcsec(radiusKm, eq.dist);
-      // Illumination is defined for the Sun, Moon, and planets — not Earth.
-      try {
-        const illum = Illumination(engineBody, time);
-        magnitude = illum.mag;
-        phaseAngle = illum.phase_angle;
-        illuminated = illum.phase_fraction;
-      } catch {
-        // Leave magnitude/phase null when the engine can't compute them.
-      }
-    } else {
-      magnitude = target.star.meta.magnitude;
-    }
+    const ecl = SphereFromVector(RotateVector(Rotation_EQD_ECT(time), eq.vec));
 
     const pos: SkyPosition = {
-      body: label,
+      body: targetLabel(target),
       timeUtc: time.toString(),
       equatorial: {
         raHours: eq.ra,
         decDegrees: eq.dec,
-        distanceAu: eq.dist,
+        distanceAu: target.kind === 'fixed' ? null : eq.dist,
       },
       horizontal: {
         altitudeDegrees: hor.altitude,
         azimuthDegrees: hor.azimuth,
         aboveHorizon: hor.altitude > 0,
       },
-      ecliptic: {
-        longitudeDegrees: ecl.elon,
-        latitudeDegrees: ecl.elat,
-      },
-      magnitude,
-      angularDiameterArcsec: angularDiameter,
-      phaseAngleDegrees: phaseAngle,
-      illuminatedFraction: illuminated,
-      // Defined for every target here — the engine rejects only Body.Earth, never a position() target.
-      sunElongationDegrees: AngleFromSun(engineBody, time),
+      ecliptic: { longitudeDegrees: ecl.lon, latitudeDegrees: ecl.lat },
+      ...measurements,
+      sunElongationDegrees: AngleFromSun(body, time),
       constellation: { abbreviation: con.symbol, name: con.name },
     };
     if (timezone) pos.timeLocal = this.formatLocal(date, timezone);
@@ -479,9 +464,9 @@ export class EphemerisService {
 
   // ---- Rise / set / transit + twilight ------------------------------------
 
-  /** Rise/set/transit cycles for a body or catalog star from `start` — the cycles alone. */
+  /** Rise/set/transit cycles for one target from `start` — the cycles alone. */
   riseSet(
-    target: RiseSetTarget,
+    target: PositionTarget,
     observer: RiseSetObserverInput,
     start: Date,
     count: number,
@@ -501,19 +486,18 @@ export class EphemerisService {
    * consecutive cycles cover consecutive days. A Sun cycle also carries the night after its day,
    * which ends where the next cycle's day begins, so each night falls in exactly one cycle.
    *
-   * A star runs the same loop on its DefineStar slot, a point at the horizon like a planet. The
-   * eight slots are module state that any later definition overwrites, so resolve the star with
-   * `resolveStarTarget()` in the same synchronous call that searches it, never ahead of it.
+   * The engine stores stars in mutable slots. Anchor each cycle at its own cursor
+   * so restarting from resumeAt is identical to continuing the loop.
    */
   riseSetSearch(
-    target: RiseSetTarget,
+    target: PositionTarget,
     observer: RiseSetObserverInput,
     start: Date,
     count: number,
     timezone?: string,
   ): RiseSetSearch {
     const obs = this.toObserver(observer);
-    const engineBody = target.kind === 'body' ? BODY_ENUM[target.body] : target.star.slot;
+    const engineBody = loadTarget(target, MakeTime(start));
     const heightAboveHorizon = observer.heightAboveHorizon ?? 0;
     const horizon = riseSetHorizon(engineBody, obs, heightAboveHorizon);
     const isSun = target.kind === 'body' && target.body === 'sun';
@@ -546,6 +530,7 @@ export class EphemerisService {
     const cycles = [cycle];
     let resumeAt = cycle.resume();
     while (cycles.length < count) {
+      if (target.kind === 'star') loadTarget(target, MakeTime(resumeAt));
       cycle = cycleAt(resumeAt);
       cycles.push(cycle);
       resumeAt = cycle.resume();
@@ -570,6 +555,7 @@ export class EphemerisService {
         setUtc: c.set ? c.set.toString() : null,
         transitUtc: c.transit ? c.transit.time.toString() : null,
         transitAltitudeDegrees: c.transit ? c.transit.hor.altitude : null,
+        ...transitMeasurements(target, obs, c.transit?.time.date),
       };
       if (c.note) event.note = c.note;
       const nightEnd = nightEnds[i];
@@ -587,7 +573,7 @@ export class EphemerisService {
     });
 
     const search: RiseSetSearch = {
-      body: target.kind === 'body' ? target.body : target.star.meta.name,
+      body: targetLabel(target),
       events,
       resumeAt,
     };
@@ -830,12 +816,7 @@ export class EphemerisService {
     const quarters: QuarterEvent[] = [];
     let mq = SearchMoonQuarter(time.date);
     for (let i = 0; i < 4; i++) {
-      const q: QuarterEvent = {
-        quarter: quarterName(mq.quarter),
-        timeUtc: mq.time.toString(),
-      };
-      if (timezone) q.timeLocal = this.formatLocal(mq.time.date, timezone);
-      quarters.push(q);
+      quarters.push(this.quarterRecord(mq, timezone));
       mq = NextMoonQuarter(mq);
     }
 
@@ -970,17 +951,22 @@ export class EphemerisService {
     return out;
   }
 
+  private quarterRecord(mq: MoonQuarter, timezone?: string): QuarterEvent {
+    const distanceAu = GeoMoon(mq.time).Length();
+    return {
+      quarter: quarterName(mq.quarter),
+      timeUtc: mq.time.toString(),
+      ...(timezone ? { timeLocal: this.formatLocal(mq.time.date, timezone) } : {}),
+      distanceAu,
+      distanceKm: distanceAu * KM_PER_AU,
+    };
+  }
+
   private moonQuarterEvents(start: Date, count: number, timezone?: string): EventRecord[] {
     const out: EventRecord[] = [];
     let mq = SearchMoonQuarter(start);
     for (let i = 0; i < count && withinSpan(mq.time.date); i++) {
-      const rec: EventRecord = {
-        event: 'moon_quarter',
-        timeUtc: mq.time.toString(),
-        quarter: quarterName(mq.quarter),
-      };
-      if (timezone) rec.timeLocal = this.formatLocal(mq.time.date, timezone);
-      out.push(rec);
+      out.push({ event: 'moon_quarter', ...this.quarterRecord(mq, timezone) });
       mq = NextMoonQuarter(mq);
     }
     return out;
@@ -988,7 +974,7 @@ export class EphemerisService {
 
   /**
    * Lunar eclipses. The contact times are geocentric — the same instants everywhere — so
-   * an observer changes nothing but adds local circumstances: the Moon's altitude at each
+   * an observer changes nothing but adds local circumstances: the Moon's altitude and azimuth at each
    * contact, and whether it is up for any of them.
    */
   private lunarEclipseEvents(
@@ -1027,14 +1013,7 @@ export class EphemerisService {
         kind: ecl.kind,
         obscuration: ecl.obscuration,
         contacts: contactTimes(contacts),
-        ...(obs
-          ? localCircumstances(
-              contacts.map(([phase, time]) => [
-                phase,
-                time && this.altitudeDegrees(Body.Moon, obs, time),
-              ]),
-            )
-          : {}),
+        ...(obs ? localCircumstances(Body.Moon, obs, contacts) : {}),
       };
       if (timezone) {
         rec.timeLocal = this.formatLocal(peak.date, timezone);
@@ -1049,7 +1028,7 @@ export class EphemerisService {
   /**
    * Solar eclipses. With an observer the search is local — `SearchLocalSolarEclipse` only
    * returns eclipses with the Sun up at first or last contact — and each record carries
-   * the Sun's altitude at every contact. Without one it is global: kind, peak time,
+   * the Sun's altitude and azimuth at every contact. Without one it is global: kind, peak time,
    * obscuration, and where on Earth a total or annular eclipse is greatest.
    */
   private solarEclipseEvents(
@@ -1086,7 +1065,7 @@ export class EphemerisService {
           kind: ecl.kind,
           obscuration: ecl.obscuration,
           contacts: contactTimes(times),
-          ...localCircumstances(contacts.map(([phase, contact]) => [phase, contact?.altitude])),
+          ...localCircumstances(Body.Sun, obs, times),
         };
         if (timezone) {
           rec.timeLocal = this.formatLocal(peakTime.date, timezone);
@@ -1341,15 +1320,17 @@ export class EphemerisService {
       shower: shower.name,
       showerCode: shower.code,
       zhr: shower.zhr,
+      zhrHasPlus: shower.zhrHasPlus,
+      calendarEdition: IMO_CALENDAR_EDITION,
       radiantRaHours: shower.radiantRaDegrees / 15,
       radiantDecDegrees: shower.radiantDecDegrees,
-      activityStartDate: activityDate(shower.activity2026.start, shower, peak),
-      activityEndDate: activityDate(shower.activity2026.end, shower, peak),
+      activityStartDate: activityDate(shower.activity.start, shower, peak),
+      activityEndDate: activityDate(shower.activity.end, shower, peak),
       moonIlluminatedFraction: Illumination(Body.Moon, peak).phase_fraction,
     };
     if (obs) {
       rec.radiantAltitudeDegrees = radiantAltitudeDegrees(shower, obs, peak);
-      rec.sunAltitudeDegrees = this.altitudeDegrees(Body.Sun, obs, peak);
+      rec.sunAltitudeDegrees = horizontalPosition(Body.Sun, obs, peak).altitude;
     }
     if (timezone) rec.timeLocal = this.formatLocal(peak.date, timezone);
     return rec;
@@ -1372,25 +1353,22 @@ export class EphemerisService {
     const sunAlt = sunHor.altitude;
     const skyCondition = skyConditionFromSunAltitude(sunAlt);
 
-    const candidates: SkyPosition[] = [];
+    const moon = Equator(Body.Moon, time, obs, true, true);
+    const candidates: SkyPosition<number>[] = [];
 
     // Naked-eye solar-system bodies only — the tool advertises a naked-eye surface,
     // so skip telescopic bodies (Uranus, Neptune, Pluto are marked nakedEye:false).
     // The Sun is nakedEye:true, so daytime answers stay honest.
     for (const body of Object.keys(BODY_META) as BodyName[]) {
       if (!BODY_META[body].nakedEye) continue;
-      const pos = this.position({ kind: 'body', body }, observer, date, opts.timezone);
+      const pos = this.position({ kind: 'body', body }, observer, date, opts.timezone, moon);
       if (pos.horizontal.altitudeDegrees >= opts.minAltitude) candidates.push(pos);
     }
 
     if (opts.includeStars) {
-      // Allocate slots from the catalog up to the eight available; for the rest,
-      // reuse slot 0 sequentially since each position() call is independent.
-      let slotIndex = 0;
-      for (const star of STAR_CATALOG) {
-        const target = this.defineStarTarget(star, slotIndex % STAR_SLOTS.length);
-        slotIndex += 1;
-        const pos = this.position({ kind: 'star', star: target }, observer, date, opts.timezone);
+      for (const [index, meta] of STAR_CATALOG.entries()) {
+        const star = { slot: STAR_SLOTS[index % STAR_SLOTS.length] ?? Body.Star1, meta };
+        const pos = this.position({ kind: 'star', star }, observer, date, opts.timezone, moon);
         if (pos.horizontal.altitudeDegrees >= opts.minAltitude) candidates.push(pos);
       }
     }
@@ -1415,9 +1393,9 @@ export class EphemerisService {
     return { bodies, skyCondition, sunAltitudeDegrees: sunAlt };
   }
 
-  /** Resolve a single named star into a DefineStar slot for get_sky_position and get_rise_set. */
-  resolveStarTarget(name: string): StarTarget {
-    return this.defineStarTarget(this.lookupStar(name), 0);
+  /** Reserve the first slot. The observation or cycle loads it at the requested epoch. */
+  resolveStarTarget(name: string) {
+    return { meta: this.lookupStar(name), slot: Body.Star1 };
   }
 
   // ---- Internal ------------------------------------------------------------
@@ -1425,25 +1403,9 @@ export class EphemerisService {
   private toObserver(o: ObserverInput): Observer {
     return new Observer(o.latitude, o.longitude, o.elevation);
   }
-
-  /**
-   * Apparent topocentric altitude of a body, refraction-corrected — the same computation
-   * `position()` reports and astronomy-engine uses for a local solar eclipse's contacts.
-   */
-  private altitudeDegrees(body: Body, obs: Observer, time: AstroTime): number {
-    const eq = Equator(body, time, obs, true, true);
-    return Horizon(time, obs, eq.ra, eq.dec, 'normal').altitude;
-  }
 }
 
 // --- Pure helpers (module-level, no service state) -------------------------
-
-/** Angular diameter in arcseconds from a body radius (km) and distance (AU). */
-function angularDiameterArcsec(radiusKm: number, distanceAu: number): number {
-  const distanceKm = distanceAu * KM_PER_AU;
-  const radians = 2 * Math.atan(radiusKm / distanceKm);
-  return radians * (180 / Math.PI) * 3600;
-}
 
 /** Degrees folded into [0, 360). */
 const toTurn = (degrees: number): number => ((degrees % 360) + 360) % 360;
@@ -1463,7 +1425,7 @@ const GENITIVES = new Map(
 );
 
 /**
- * Rewrite a lower-cased, whitespace-split Bayer designation into the catalog's own form
+ * Rewrite a lower-cased Bayer designation into the catalog's own form
  * (`<letter name> <constellation genitive>`): a Greek symbol becomes its name, an IAU
  * abbreviation its genitive. Anything else passes through, so an input that is not a
  * designation simply misses the index.
@@ -1573,20 +1535,28 @@ function contactTimes(contacts: EclipseContacts<AstroTime>): Record<string, stri
   );
 }
 
-/**
- * Local circumstances from the eclipsed body's altitude at each contact: the altitudes
- * keyed by phase (null where a phase does not occur), and the one visibility rule both
- * eclipse classes share — visible when the body is above the horizon at any contact.
- */
+/** Same apparent topocentric coordinates as position() and the engine's local solar contacts. */
+function horizontalPosition(body: Body, obs: Observer, time: AstroTime) {
+  const eq = Equator(body, time, obs, true, true);
+  return Horizon(time, obs, eq.ra, eq.dec, 'normal');
+}
+
+/** An eclipse is locally visible when the body is above the horizon at any contact. */
 function localCircumstances(
-  altitudes: EclipseContacts<number>,
-): Pick<EventRecord, 'contactAltitudesDegrees' | 'localVisible'> {
-  return {
-    contactAltitudesDegrees: Object.fromEntries(
-      altitudes.map(([phase, altitude]) => [phase, altitude ?? null]),
-    ),
-    localVisible: altitudes.some(([, altitude]) => altitude !== undefined && altitude > 0),
-  };
+  body: Body.Sun | Body.Moon,
+  obs: Observer,
+  contacts: EclipseContacts<AstroTime>,
+) {
+  const contactAltitudesDegrees: Partial<Record<EclipsePhase, number | null>> = {};
+  const contactAzimuthsDegrees: Partial<Record<EclipsePhase, number | null>> = {};
+  let localVisible = false;
+  for (const [phase, time] of contacts) {
+    const position = time && horizontalPosition(body, obs, time);
+    contactAltitudesDegrees[phase] = position?.altitude ?? null;
+    contactAzimuthsDegrees[phase] = position?.azimuth ?? null;
+    if (position && position.altitude > 0) localVisible = true;
+  }
+  return { contactAltitudesDegrees, contactAzimuthsDegrees, localVisible };
 }
 
 /** The rotation from the J2000 equator to the J2000 mean ecliptic — fixed, so built once. */
@@ -1634,7 +1604,7 @@ function nextSolarLongitude(target: number, from: AstroTime): AstroTime {
 
 /**
  * The UTC date (YYYY-MM-DD), near a maximum at `peak`, on which the Sun reaches the λ⊙ it
- * held at 12:00 UT on `calendarDate` — one of the 2026 calendar's activity bounds. Kept in
+ * held at 12:00 UT on `calendarDate` — one of the calendar's activity bounds. Kept in
  * λ⊙ rather than as a date, the window moves with the maximum across the span, as the
  * maximum's own date does, and needs no year-boundary case: the Quadrantids' opens in the
  * previous calendar year.

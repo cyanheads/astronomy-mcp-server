@@ -1054,8 +1054,8 @@ describe('findEvents — eclipse contacts on the local clock', () => {
 });
 
 /**
- * The nine major showers of the IMO 2026 Meteor Shower Calendar (Table 5): each maximum's
- * UTC date, its activity window, ZHR, and J2000 radiant. The oracle for the 2026 records.
+ * The IMO 2026 maximum and activity dates for the nine showers, paired with the rates
+ * and J2000 radiants published in the 2027 Meteor Shower Calendar (Table 5).
  */
 const IMO_2026 = (
   [
@@ -1064,7 +1064,7 @@ const IMO_2026 = (
     ['LYR', 'April Lyrids', '2026-04-22', '2026-04-14', '2026-04-30', 18, 271, 34],
     ['ETA', 'η-Aquariids', '2026-05-06', '2026-04-19', '2026-05-28', 50, 338, -1],
     ['SDA', 'Southern δ-Aquariids', '2026-07-31', '2026-07-12', '2026-08-23', 25, 340, -16],
-    ['PER', 'Perseids', '2026-08-13', '2026-07-17', '2026-08-24', 100, 48, 58],
+    ['PER', 'Perseids', '2026-08-13', '2026-07-17', '2026-08-24', 110, 48, 58],
     ['ORI', 'Orionids', '2026-10-21', '2026-10-02', '2026-11-07', 20, 95, 16],
     ['LEO', 'Leonids', '2026-11-17', '2026-11-06', '2026-11-30', 15, 152, 22],
     ['GEM', 'Geminids', '2026-12-14', '2026-12-04', '2026-12-20', 150, 112, 33],
@@ -1345,7 +1345,7 @@ describe('findEvents — meteor showers', () => {
   /**
    * Every maximum of the supported span, 1900 through 2100: nine a year, each where λ⊙
    * reaches its table value, with an activity window bounded by the UTC dates on which the
-   * Sun reaches the λ⊙ it held at 12:00 UT on the calendar's 2026 start and end dates.
+   * Sun reaches the λ⊙ it held at 12:00 UT on the calendar's 2027 start and end dates.
    */
   describe('across the whole supported span', () => {
     let events: EventRecord[];
@@ -1389,7 +1389,11 @@ describe('findEvents — meteor showers', () => {
       const bounds = new Map<string, number[]>(
         IMO_2026.map((s) => [
           s.code,
-          [s.from, s.to].map((d) => imoSolarLongitude(new Date(`${d}T12:00:00Z`))),
+          // The 2027 table retains the month/day pairs, with QUA starting the previous December.
+          [s.from, s.to].map((d) => {
+            const year = d.startsWith('2025') ? 2026 : 2027;
+            return imoSolarLongitude(new Date(`${year}${d.slice(4)}T12:00:00Z`));
+          }),
         ]),
       );
       const reachedOn = (date: string, longitude: number) => {
@@ -1413,7 +1417,7 @@ describe('findEvents — meteor showers', () => {
       const qua = events[0]!;
       expect(qua.showerCode).toBe('QUA');
       expect(qua.timeUtc.slice(0, 10)).toBe('1900-01-02');
-      expect([qua.activityStartDate, qua.activityEndDate]).toEqual(['1899-12-27', '1900-01-11']);
+      expect([qua.activityStartDate, qua.activityEndDate]).toEqual(['1899-12-26', '1900-01-10']);
     });
 
     it('ends with the 2100 Geminids and Ursids, the 2101 Quadrantids past the span', () => {
@@ -1774,24 +1778,23 @@ describe('riseSet', () => {
     expect(cycle?.twilight?.astronomical).toEqual({ dawnUtc: null, duskUtc: null });
   });
 
-  it('keeps every twilight time between its cycle_s set and the next rise', () => {
-    const sites = {
+  it.each(
+    Object.entries({
       London: LONDON,
       Paris: { latitude: 48.86, longitude: 2.35, elevation: 0 },
       Helsinki: { latitude: 60.17, longitude: 24.94, elevation: 0 },
-    };
-    for (const [name, site] of Object.entries(sites)) {
-      const cycles = svc.riseSet(SUN, site, new Date('2026-04-15T12:00:00Z'), 141);
-      for (const [i, cycle] of cycles.slice(0, -1).entries()) {
-        const set = Date.parse(cycle.setUtc as string);
-        const nextRise = Date.parse(cycles[i + 1]!.riseUtc as string);
-        for (const depth of ['civil', 'nautical', 'astronomical'] as const) {
-          for (const at of [cycle.twilight![depth].duskUtc, cycle.twilight![depth].dawnUtc]) {
-            if (at === null) continue;
-            const label = `${name} set ${cycle.setUtc} ${depth} ${at}`;
-            expect(Date.parse(at), label).toBeGreaterThan(set);
-            expect(Date.parse(at), label).toBeLessThan(nextRise);
-          }
+    }),
+  )('keeps every twilight time between its cycle_s set and the next rise in %s', (name, site) => {
+    const cycles = svc.riseSet(SUN, site, new Date('2026-04-15T12:00:00Z'), 141);
+    for (const [i, cycle] of cycles.slice(0, -1).entries()) {
+      const set = Date.parse(cycle.setUtc as string);
+      const nextRise = Date.parse(cycles[i + 1]!.riseUtc as string);
+      for (const depth of ['civil', 'nautical', 'astronomical'] as const) {
+        for (const at of [cycle.twilight![depth].duskUtc, cycle.twilight![depth].dawnUtc]) {
+          if (at === null) continue;
+          const label = `${name} set ${cycle.setUtc} ${depth} ${at}`;
+          expect(Date.parse(at), label).toBeGreaterThan(set);
+          expect(Date.parse(at), label).toBeLessThan(nextRise);
         }
       }
     }
@@ -2174,15 +2177,15 @@ describe('riseSet', () => {
       },
     );
 
-    it('serves a paged series across polar transitions exactly as one search does', () => {
-      const walks = [
-        { body: 'sun', site: TROMSO, start: '2026-11-01T12:00:00Z', count: 100 },
-        { body: 'sun', site: TROMSO, start: '2026-12-10T12:00:00Z', count: 70 },
-        { body: 'sun', site: SVALBARD, start: '2026-04-01T00:00:00Z', count: 100 },
-        { body: 'sun', site: SVALBARD, start: '2026-08-01T00:00:00Z', count: 100 },
-        { body: 'moon', site: TROMSO, start: '2026-01-03T00:00:00Z', count: 100 },
-      ] as const;
-      for (const { body, site, start, count } of walks) {
+    it.each([
+      { body: 'sun', site: TROMSO, start: '2026-11-01T12:00:00Z', count: 100 },
+      { body: 'sun', site: TROMSO, start: '2026-12-10T12:00:00Z', count: 70 },
+      { body: 'sun', site: SVALBARD, start: '2026-04-01T00:00:00Z', count: 100 },
+      { body: 'sun', site: SVALBARD, start: '2026-08-01T00:00:00Z', count: 100 },
+      { body: 'moon', site: TROMSO, start: '2026-01-03T00:00:00Z', count: 100 },
+    ] as const)(
+      'serves a paged series across polar transitions exactly as one search does for $body at $site.latitude from $start',
+      ({ body, site, start, count }) => {
         const label = `${body} at ${site.latitude} from ${start}`;
         const target = { kind: 'body', body } as const;
         const direct = svc.riseSet(target, site, new Date(start), count);
@@ -2197,14 +2200,14 @@ describe('riseSet', () => {
         }
         expect(pages, label).toBeGreaterThanOrEqual(3);
         expect(paged, label).toEqual(direct);
-      }
-    });
+      },
+    );
   });
 });
 
 /**
  * A catalog star runs the same cycle loop as a solar-system body, on the DefineStar slot
- * `resolveStarTarget()` loads. It is a point at the horizon, its day is one sidereal day, and
+ * loaded at each cycle cursor. It is a point at the horizon, its day is one sidereal day, and
  * it carries no twilight and no night in progress.
  */
 describe('riseSet — catalog stars', () => {
@@ -2220,11 +2223,11 @@ describe('riseSet — catalog stars', () => {
     expect(search.events).toHaveLength(1);
     const cycle = search.events[0]!;
     expect(cycle).toMatchObject({
-      riseUtc: '2026-11-05T07:10:47.470Z',
-      transitUtc: '2026-11-05T11:56:45.982Z',
-      setUtc: '2026-11-05T16:42:44.516Z',
+      riseUtc: '2026-11-05T07:10:49.179Z',
+      transitUtc: '2026-11-05T11:56:44.958Z',
+      setUtc: '2026-11-05T16:42:40.760Z',
     });
-    expect(Math.abs(cycle.transitAltitudeDegrees! - 25.69)).toBeLessThan(0.01);
+    expect(Math.abs(cycle.transitAltitudeDegrees! - 25.68)).toBeLessThan(0.01);
     expect(cycle.note).toBeUndefined();
     expect(cycle.twilight).toBeUndefined();
     expect(search.nightInProgress).toBeUndefined();
@@ -2280,7 +2283,16 @@ describe('riseSet — catalog stars', () => {
     const target = star('Antares');
     const [first, second] = svc.riseSet(target, OBSERVER, START, 2);
     expect(first?.riseUtc).toBeNull();
-    expect(first?.setUtc).toBe(SearchRiseSet(target.star.slot, obs, -1, START, 2)!.toString());
+    // The search slot now holds the second cycle's coordinates. Reconstruct the opener
+    // independently from HIP 80763 for the direct engine comparison.
+    const years = MakeTime(START).ut / 365.25;
+    DefineStar(
+      Body.Star8,
+      16.4901 - (12.11 * years) / (54e6 * Math.cos((26.432 * Math.PI) / 180)),
+      -26.432 - (23.3 * years) / 3.6e6,
+      550,
+    );
+    expect(first?.setUtc).toBe(SearchRiseSet(Body.Star8, obs, -1, START, 2)!.toString());
     expect(first?.note).toBe(
       'Already above the horizon when this cycle opens — no rise in this cycle.',
     );

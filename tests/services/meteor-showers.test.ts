@@ -18,21 +18,30 @@ const cpuMs = (work: () => void): number => {
   return (user + system) / 1000;
 };
 
-/**
- * Thread CPU per call on `text`, the least of three batches of `calls` calls. A pause for
- * garbage collection only ever adds time, so the least is the cleanest sample.
- */
-const perCallMs = (text: string, calls: number): number =>
-  Math.min(
-    ...Array.from({ length: 3 }, () =>
-      cpuMs(() => {
-        for (let i = 0; i < calls; i++) findShower(text);
-      }),
-    ),
-  ) / calls;
-
-/** Thread CPU a batch on the smallest input is sized to, well above the clock's resolution. */
+/** About two milliseconds per batch on a high-resolution thread clock. */
 const BATCH_MS = 2;
+
+/**
+ * Virtualized Linux can account for a thread in coarse ticks. Grow a batch until
+ * the clock has actually advanced before using it in either side of a ratio.
+ */
+function perCallMs(text: string, calls: number): number {
+  let least = Number.POSITIVE_INFINITY;
+  for (let sample = 0; sample < 3; sample++) {
+    let elapsed = 0;
+    for (let n = calls; n <= calls * 1024; n *= 2) {
+      elapsed = cpuMs(() => {
+        for (let i = 0; i < n; i++) findShower(text);
+      });
+      if (elapsed >= BATCH_MS) {
+        least = Math.min(least, elapsed / n);
+        break;
+      }
+    }
+    if (elapsed < BATCH_MS) throw new Error('Could not resolve thread CPU time');
+  }
+  return least;
+}
 
 /**
  * Growth of per-call CPU from `smallest` characters through 64× that, doubling. Every
@@ -46,10 +55,7 @@ const BATCH_MS = 2;
  */
 const expectLinearGrowth = (make: (length: number) => string, smallest: number) => {
   const base = make(smallest);
-  const probeMs = cpuMs(() => {
-    for (let i = 0; i < 20; i++) findShower(base);
-  });
-  const baseCalls = Math.max(1, Math.ceil((20 * BATCH_MS) / Math.max(probeMs, 0.001)));
+  const baseCalls = Math.max(1, Math.ceil(BATCH_MS / perCallMs(base, 20)));
   const charsPerBatch = baseCalls * base.length;
   for (let factor = 2; factor <= 64; factor *= 2) {
     const text = make(smallest * factor);

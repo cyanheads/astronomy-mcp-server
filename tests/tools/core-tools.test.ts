@@ -141,7 +141,8 @@ describe('astronomy_get_sky_position', () => {
     // …and a content[]-only client can still recover what structuredContent says.
     expectExactCarried(text, result.equatorial.ra_hours);
     expectExactCarried(text, result.equatorial.dec_degrees);
-    expectExactCarried(text, result.equatorial.distance_au);
+    expect(result.equatorial.distance_au).toBeTypeOf('number');
+    expectExactCarried(text, result.equatorial.distance_au!);
     expectExactCarried(text, result.horizontal.altitude_degrees);
     expectExactCarried(text, result.horizontal.azimuth_degrees);
     expectExactCarried(text, result.ecliptic.longitude_degrees);

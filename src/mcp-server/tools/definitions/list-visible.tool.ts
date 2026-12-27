@@ -8,7 +8,9 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { num, pct, sig } from '@/mcp-server/tools/format-numbers.js';
+import { invalidElevation, timezoneInput } from '@/mcp-server/tools/observer-inputs.js';
 import { getEphemerisService } from '@/services/ephemeris/ephemeris-service.js';
+import { isModeledElevation } from '@/services/ephemeris/observer-elevation.js';
 import { SkyPositionOutput } from './get-sky-position.tool.js';
 
 /**
@@ -20,6 +22,11 @@ import { SkyPositionOutput } from './get-sky-position.tool.js';
  */
 const VisibleBodySchema = SkyPositionOutput.omit({ body_metadata: true })
   .extend({
+    equatorial: SkyPositionOutput.shape.equatorial
+      .extend({
+        distance_au: z.number().describe('Distance from the observer in astronomical units.'),
+      })
+      .describe('Apparent topocentric equatorial coordinates of date and observer distance.'),
     rank: z
       .number()
       .describe(
@@ -57,7 +64,7 @@ export type ListVisibleOutputType = z.infer<typeof ListVisibleOutput>;
 export const listVisibleTool = tool('astronomy_list_visible', {
   title: 'astronomy-mcp-server: list visible bodies',
   description:
-    'List naked-eye solar-system bodies and optional catalog stars for an observer location and instant. Returns altitude, azimuth, angular distance from the Sun, and a visibility note for each body meeting min_altitude. Above-horizon bodies rank first. Within each group, brighter bodies rank first, with higher altitude breaking ties. Notes flag horizon obstruction, daylight, civil twilight, or glare where applicable. The Sun’s altitude determines the returned sky condition. For tonight, use astronomy_get_rise_set on the Sun and pass an instant after astronomical dusk. Default elevation is 0 m. Resolve coordinates upstream and pass an IANA timezone for observer-local times.',
+    'List naked-eye solar-system bodies and optional catalog stars for an observer location and instant. Returns altitude, azimuth, angular distances from the Sun and Moon, and a visibility note for each body meeting min_altitude. Above-horizon bodies rank first. Within each group, brighter bodies rank first, with higher altitude breaking ties. Notes flag horizon obstruction, daylight, civil twilight, or glare where applicable. The Sun’s altitude determines the returned sky condition. For tonight, use astronomy_get_rise_set on the Sun and pass an instant after astronomical dusk. Default elevation is 0 m. Resolve coordinates upstream and pass an IANA timezone for observer-local times.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
   input: z.object({
     latitude: z
@@ -73,19 +80,16 @@ export const listVisibleTool = tool('astronomy_list_visible', {
     elevation: z
       .number()
       .default(0)
-      .describe('Observer elevation in meters above sea level. Default 0.'),
+      .describe(
+        'Observer elevation in meters above sea level. Use -500 through 100000. Default 0.',
+      ),
     time: z
       .string()
       .optional()
       .describe(
         'Evaluation instant as an ISO 8601 UTC string, e.g. "2024-08-12T05:00:00Z". Defaults to now. A single instant, not a window. A value with no zone designator is read as UTC, not the local zone of the server process.',
       ),
-    timezone: z
-      .string()
-      .optional()
-      .describe(
-        'IANA timezone for localized output, e.g. "America/Los_Angeles". When omitted, output is UTC-only.',
-      ),
+    timezone: timezoneInput,
     min_altitude: z
       .number()
       .min(-90)
@@ -101,6 +105,7 @@ export const listVisibleTool = tool('astronomy_list_visible', {
   }),
   output: ListVisibleOutput,
   errors: [
+    invalidElevation,
     {
       reason: 'invalid_time',
       code: JsonRpcErrorCode.InvalidParams,
@@ -131,7 +136,8 @@ export const listVisibleTool = tool('astronomy_list_visible', {
 
   handler(input, ctx) {
     const svc = getEphemerisService();
-    const timezone = svc.resolveTimezone(input.timezone ?? getServerConfig().defaultTimezone);
+    if (!isModeledElevation(input.elevation)) throw ctx.fail('invalid_elevation');
+    const timezone = svc.resolveTimezone(input.timezone || getServerConfig().defaultTimezone);
     const date = svc.resolveTime(input.time);
     const observer = {
       latitude: input.latitude,
@@ -176,6 +182,9 @@ export const listVisibleTool = tool('astronomy_list_visible', {
         angular_diameter_arcsec: b.angularDiameterArcsec,
         phase_angle_degrees: b.phaseAngleDegrees,
         illuminated_fraction: b.illuminatedFraction,
+        ...(b.moonSeparationDegrees !== undefined
+          ? { moon_separation_degrees: b.moonSeparationDegrees }
+          : {}),
         sun_elongation_degrees: b.sunElongationDegrees,
         constellation: b.constellation,
         rank: b.rank,
@@ -220,6 +229,9 @@ export const listVisibleTool = tool('astronomy_list_visible', {
           `phase ${orNa(b.phase_angle_degrees, 1, '°')}`,
           `illum ${b.illuminated_fraction === null ? 'n/a' : pct(b.illuminated_fraction, 0)}`,
           `elong ${num(b.sun_elongation_degrees, 1, '°')}`,
+          ...(b.moon_separation_degrees !== undefined
+            ? [`Moon separation ${num(b.moon_separation_degrees, 1, '°')}`]
+            : []),
           `ecl lon ${num(b.ecliptic.longitude_degrees, 1, '°')} lat ${num(b.ecliptic.latitude_degrees, 1, '°')}`,
           `${b.constellation.name} (${b.constellation.abbreviation})`,
           `${b.time_utc}${b.time_local ? ` (local ${b.time_local})` : ''}`,

@@ -80,9 +80,9 @@ export interface RiseSetObserverInput extends ObserverInput {
 }
 
 /** Equatorial coordinates, normalized to sidereal hours + degrees. */
-export interface EquatorialCoords {
+export interface EquatorialCoords<Distance extends number | null = number | null> {
   decDegrees: number;
-  distanceAu: number;
+  distanceAu: Distance;
   raHours: number;
 }
 
@@ -106,15 +106,17 @@ export interface ConstellationRef {
 }
 
 /** Full apparent position record for one body at one instant. */
-export interface SkyPosition {
+export interface SkyPosition<Distance extends number | null = number | null> {
   angularDiameterArcsec: number | null;
   body: string;
   constellation: ConstellationRef;
   ecliptic: EclipticCoords;
-  equatorial: EquatorialCoords;
+  equatorial: EquatorialCoords<Distance>;
   horizontal: HorizontalCoords;
   illuminatedFraction: number | null;
   magnitude: number | null;
+  /** Apparent topocentric angle, omitted for the Moon. */
+  moonSeparationDegrees?: number;
   phaseAngleDegrees: number | null;
   /** Angular distance from the Sun in degrees [0,180], seen from Earth's center. */
   sunElongationDegrees: number;
@@ -123,7 +125,7 @@ export interface SkyPosition {
 }
 
 /** A SkyPosition enriched for the "what's up" list. */
-export interface VisibleBody extends SkyPosition {
+export interface VisibleBody extends SkyPosition<number> {
   rank: number;
   visibilityNote: string;
 }
@@ -160,7 +162,11 @@ export interface RiseSetEvent {
   setLocal?: string;
   setUtc: string | null;
   transitAltitudeDegrees: number | null;
+  transitAngularDiameterArcsec?: number | null;
   transitLocal?: string;
+  transitMagnitude?: number | null;
+  transitMoonIlluminatedFraction?: number | null;
+  transitMoonSeparationDegrees?: number | null;
   transitUtc: string | null;
   twilight?: TwilightSet;
 }
@@ -183,6 +189,9 @@ export interface RiseSetSearch {
 export type QuarterName = 'new' | 'first_quarter' | 'full' | 'last_quarter';
 
 export interface QuarterEvent {
+  /** Center-to-center Earth–Moon distance at the quarter instant. */
+  distanceAu: number;
+  distanceKm: number;
   quarter: QuarterName;
   timeLocal?: string;
   timeUtc: string;
@@ -205,7 +214,7 @@ export interface MoonPhaseResult {
 /**
  * Eclipse contact phases, bare-named. A solar eclipse uses the five from `partial_begin`
  * to `partial_end`; a lunar eclipse adds the two penumbral contacts. `contacts` keys each
- * phase as `<phase>_utc`, `contactAltitudesDegrees` by the bare name.
+ * phase as `<phase>_utc`, altitude and azimuth maps by the bare name.
  */
 export type EclipsePhase =
   | 'penumbral_begin'
@@ -228,6 +237,8 @@ export interface EventRecord {
   body?: string;
   /** Two-body conjunction only: the second body, in the order the caller named the pair. */
   body2?: string;
+  /** Edition of the IMO calendar supplying the shower data, independent of peak year. */
+  calendarEdition?: number;
   /** Which conjunction an inner planet reaches with the Sun — inferior (near side) or superior (far side). */
   conjunctionKind?: 'inferior' | 'superior';
   /**
@@ -235,6 +246,8 @@ export interface EventRecord {
    * each contact, keyed by phase; null for a phase that does not occur. Observer only.
    */
   contactAltitudesDegrees?: Partial<Record<EclipsePhase, number | null>>;
+  /** Degrees clockwise from north, keyed and nullable as the contact altitudes. */
+  contactAzimuthsDegrees?: Partial<Record<EclipsePhase, number | null>>;
   /** Solar/lunar eclipse contact times (ISO 8601 UTC), present per eclipse phase. */
   contacts?: Record<string, string | null>;
   /**
@@ -293,6 +306,8 @@ export interface EventRecord {
   which?: 'march' | 'september' | 'june' | 'december';
   /** Meteor shower: zenithal hourly rate at the maximum. */
   zhr?: number;
+  /** Whether the IMO table prints a plus after the numeric rate. */
+  zhrHasPlus?: boolean;
 }
 
 /**
@@ -331,6 +346,10 @@ export interface CatalogStar {
   magnitude: number;
   /** Canonical common name, e.g. "Sirius". */
   name: string;
+  /** Northward proper motion, mas per Julian year. */
+  pmDecMasPerYear: number;
+  /** Eastward proper motion μ_α cos(δ), mas per Julian year. */
+  pmRaMasPerYear: number;
   /** Right ascension in sidereal hours [0,24), J2000. */
   raHours: number;
 }

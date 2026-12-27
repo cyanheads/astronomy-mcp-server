@@ -17,13 +17,14 @@ import {
   RAD2DEG,
   SearchRiseSet,
 } from 'astronomy-engine';
+import { isModeledElevation } from './observer-elevation.js';
 
 const MILLIS_PER_DAY = 86_400_000;
 
 /** Keep the residual on the same upper-limb horizon as Astronomy Engine's search. */
 export function riseSetHorizon(target: Body, observer: Observer, heightMeters: number) {
   const groundMeters = observer.height - heightMeters;
-  if (groundMeters < -500 || groundMeters > 100_000) {
+  if (!isModeledElevation(groundMeters)) {
     throw invalidParams('Reference terrain elevation must be between -500 and 100,000 meters.', {
       reason: 'invalid_horizon',
     });

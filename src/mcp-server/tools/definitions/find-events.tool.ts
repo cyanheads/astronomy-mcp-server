@@ -2,7 +2,7 @@
  * @fileoverview astronomy_find_events — consolidated forward search for ten event
  *   classes under one `event` enum. Both eclipse classes take an optional observer:
  *   solar eclipses are global without one and local with one, and lunar eclipses gain
- *   the Moon's altitude at each contact. meteor_shower returns the maxima of the nine
+ *   the Moon's altitude and azimuth at each contact. meteor_shower returns the maxima of the nine
  *   major showers in the bundled IMO table, and an observer adds the radiant's and the
  *   Sun's altitude at each. Every other class is geocentric; `body2` turns a conjunction
  *   with the Sun into one of two bodies. Every search stops at the end of the supported
@@ -18,7 +18,9 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { num, pct, sig } from '@/mcp-server/tools/format-numbers.js';
+import { invalidElevation, timezoneInput } from '@/mcp-server/tools/observer-inputs.js';
 import { getEphemerisService, SUPPORTED_SPAN } from '@/services/ephemeris/ephemeris-service.js';
+import { isModeledElevation } from '@/services/ephemeris/observer-elevation.js';
 import {
   EVENT_BODY_NAMES,
   EVENT_NAMES,
@@ -80,7 +82,7 @@ export const FindEventsOutput = z.object({
             .string()
             .optional()
             .describe(
-              'Event time in observer-local time, present only when a timezone was supplied.',
+              'Event time in observer-local time, present only when an explicit or configured timezone applies.',
             ),
           kind: z
             .string()
@@ -107,6 +109,12 @@ export const FindEventsOutput = z.object({
             .describe(
               "Apparent altitude in degrees of the eclipsed body (the Sun for solar_eclipse, the Moon for lunar_eclipse) above the observer's horizon at each contact, keyed by bare phase name: partial_begin, total_begin, peak, total_end, partial_end, plus penumbral_begin and penumbral_end for a lunar eclipse. Negative means below the horizon; null marks a phase this eclipse does not reach. Present only when latitude/longitude are supplied.",
             ),
+          contact_azimuths_degrees: z
+            .record(z.string(), z.number().nullable())
+            .optional()
+            .describe(
+              'Azimuth of the eclipsed body in degrees clockwise from north (east = 90°), including below-horizon contacts. Present only for an observer, with the same phase keys and nulls as contact_altitudes_degrees.',
+            ),
           contacts: z
             .record(z.string(), z.string().nullable())
             .optional()
@@ -117,7 +125,7 @@ export const FindEventsOutput = z.object({
             .record(z.string(), z.string().nullable())
             .optional()
             .describe(
-              "The contacts in observer-local time, keyed as in contacts with _local for _utc (e.g. partial_begin_local, peak_local) and null where contacts is null. Each carries whole seconds and the zone's offset at that contact's own instant, so contacts either side of a daylight-saving change carry different offsets. Present only when a timezone was supplied, exactly when time_local is.",
+              "The contacts in observer-local time, keyed as in contacts with _local for _utc (e.g. partial_begin_local, peak_local) and null where contacts is null. Each carries whole seconds and the zone's offset at that contact's own instant, so contacts either side of a daylight-saving change carry different offsets. Present only when an explicit or configured timezone applies, exactly when time_local is.",
             ),
           peak_latitude_degrees: z
             .number()
@@ -183,13 +191,13 @@ export const FindEventsOutput = z.object({
             .number()
             .optional()
             .describe(
-              'Center-to-center distance at the apsis in kilometers. Present for perigee_apogee.',
+              'Center-to-center distance in kilometers at an apsis (perigee_apogee) or from Earth to the Moon at a lunar quarter (moon_quarter).',
             ),
           distance_au: z
             .number()
             .optional()
             .describe(
-              'Center-to-center distance at the apsis in astronomical units. Present for perigee_apogee.',
+              'Center-to-center distance in astronomical units at an apsis (perigee_apogee) or from Earth to the Moon at a lunar quarter (moon_quarter).',
             ),
           shower: z
             .string()
@@ -207,17 +215,30 @@ export const FindEventsOutput = z.object({
             .describe(
               'Zenithal hourly rate at the maximum, as the calendar lists it: the meteors one observer would see in an hour under a dark, clear sky with the radiant overhead. An observed rate is usually lower. Present for meteor_shower.',
             ),
+          zhr_has_plus: z
+            .boolean()
+            .optional()
+            .describe(
+              'True when the IMO table appends a plus to the ZHR. This does not guarantee a minimum rate. Present for meteor_shower.',
+            ),
+          calendar_edition: z
+            .number()
+            .int()
+            .optional()
+            .describe(
+              'Edition year of the IMO Meteor Shower Calendar supplying this row, independent of the year of the maximum. Present for meteor_shower.',
+            ),
           radiant_ra_hours: z
             .number()
             .optional()
             .describe(
-              'Right ascension of the radiant at the maximum in sidereal hours, J2000. Present for meteor_shower.',
+              'Right ascension of the meteor shower radiant at maximum in sidereal hours, J2000. Pass with radiant_dec_degrees as ra_hours and dec_degrees to astronomy_get_sky_position or astronomy_get_rise_set for a fixed direction.',
             ),
           radiant_dec_degrees: z
             .number()
             .optional()
             .describe(
-              'Declination of the radiant at the maximum in degrees, J2000. Present for meteor_shower.',
+              'Declination of the meteor shower radiant at maximum in degrees, J2000. Use as dec_degrees with the matching ra_hours.',
             ),
           activity_start_date: z
             .string()
@@ -262,7 +283,7 @@ export type FindEventsOutputType = z.infer<typeof FindEventsOutput>;
 export const findEventsTool = tool('astronomy_find_events', {
   title: 'astronomy-mcp-server: find sky events',
   description:
-    "Search forward from a start time for the next occurrences of one sky-event class, selected by the `event` enum: solar_eclipse, lunar_eclipse, equinox, solstice, moon_quarter, opposition, conjunction, max_elongation, perigee_apogee, or meteor_shower. Both eclipse classes and meteor_shower take an optional observer (latitude and longitude together). solar_eclipse without one returns global eclipses — kind, peak time, obscuration, and for a total or annular eclipse the latitude/longitude where it is greatest; with one it returns only eclipses visible from that point, with local contact times, `local_visible`, and the Sun's altitude at each contact. lunar_eclipse returns geocentric contact times, the same instants everywhere on Earth; an observer adds `local_visible` and the Moon's altitude at each contact. meteor_shower returns the maxima of nine major annual showers from a table bundled from the IMO Meteor Shower Calendar — ZHR, J2000 radiant, activity dates, and the Moon's geocentric illuminated fraction at each; an observer adds the radiant's and the Sun's altitude at the maximum, which can fall in daylight. The maxima are the calendar's nominal ones, with no outburst predictions. `shower` narrows the search to one shower by IMO code or name. A shower counts when its maximum is at or after start, so one past its maximum but still active needs an earlier start. Every other class is geocentric and ignores a location. The body-relative events (opposition, conjunction, max_elongation, perigee_apogee) require a `body`: opposition applies to the superior planets (mars through pluto), conjunction to any planet, max_elongation to mercury and venus, and perigee_apogee to the moon (perigee/apogee), earth, or a planet (perihelion/aphelion). conjunction with `body` alone is that planet's conjunction with the Sun. Add `body2` for a conjunction of two bodies — the Moon or a planet with another: the instant they share one ecliptic longitude seen from Earth's center, with their `separation_degrees` at that instant. That separation is not always their closest approach, since two planets can pass closer days or weeks away, and listings that time conjunctions by right ascension differ by hours, or by days for slow pairs. Returns the next `count` occurrences (default 1), up to 20 per call: a larger `count`, up to 200, returns the first 20 and a notice naming the exact `start` and `count` that continue the series. Searches stop at the end of 2100, the close of the supported span; when that leaves fewer than `count`, a notice says so. Start defaults to now; pass an IANA `timezone` for observer-local timestamps, eclipse contacts included.",
+    "Search forward from a start time for the next occurrences of one sky-event class, selected by the `event` enum: solar_eclipse, lunar_eclipse, equinox, solstice, moon_quarter, opposition, conjunction, max_elongation, perigee_apogee, or meteor_shower. Both eclipse classes and meteor_shower take an optional observer (latitude and longitude together). solar_eclipse without one returns global eclipses — kind, peak time, obscuration, and for a total or annular eclipse the latitude/longitude where it is greatest; with one it returns only eclipses visible from that point, with local contact times, `local_visible`, and the Sun's altitude and azimuth at each contact. lunar_eclipse returns geocentric contact times, the same instants everywhere on Earth; an observer adds `local_visible` and the Moon's altitude and azimuth at each contact. moon_quarter includes the Earth–Moon center-to-center distance. meteor_shower returns the maxima of nine major annual showers from the bundled IMO 2027 Meteor Shower Calendar — ZHR, J2000 radiant, activity dates, and the Moon's geocentric illuminated fraction at each; an observer adds the radiant's and the Sun's altitude at the maximum, which can fall in daylight. The maxima are the calendar's nominal ones, with no outburst predictions. `shower` narrows the search to one shower by IMO code or name. A shower counts when its maximum is at or after start, so one past its maximum but still active needs an earlier start. Every other class is geocentric and ignores a location. The body-relative events (opposition, conjunction, max_elongation, perigee_apogee) require a `body`: opposition applies to the superior planets (mars through pluto), conjunction to any planet, max_elongation to mercury and venus, and perigee_apogee to the moon (perigee/apogee), earth, or a planet (perihelion/aphelion). conjunction with `body` alone is that planet's conjunction with the Sun. Add `body2` for a conjunction of two bodies — the Moon or a planet with another: the instant they share one ecliptic longitude seen from Earth's center, with their `separation_degrees` at that instant. That separation is not always their closest approach, since two planets can pass closer days or weeks away, and listings that time conjunctions by right ascension differ by hours, or by days for slow pairs. Returns the next `count` occurrences (default 1), up to 20 per call: a larger `count`, up to 200, returns the first 20 and a notice naming the exact `start` and `count` that continue the series. Searches stop at the end of 2100, the close of the supported span; when that leaves fewer than `count`, a notice says so. Start defaults to now; pass an IANA `timezone` for observer-local timestamps, eclipse contacts included.",
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
   input: z.object({
     event: z.enum(EVENT_NAMES).describe('Which class of event to search for.'),
@@ -279,7 +300,7 @@ export const findEventsTool = tool('astronomy_find_events', {
       .max(EVENTS_COUNT_CEILING)
       .default(1)
       .describe(
-        `Number of forward occurrences to return. Default 1. At most ${EVENTS_PER_CALL} are computed per call; a count up to ${EVENTS_COUNT_CEILING} returns the first ${EVENTS_PER_CALL} with a notice naming the \`start\` and \`count\` that continue the series.`,
+        `Number of forward occurrences to return. Default 1. At most ${EVENTS_PER_CALL} are computed per call. For a larger count up to ${EVENTS_COUNT_CEILING}, a notice gives the next start and count or explains that the search reached the end of 2100.`,
       ),
     body: z
       .enum(EVENT_BODY_NAMES)
@@ -318,13 +339,10 @@ export const findEventsTool = tool('astronomy_find_events', {
     elevation: z
       .number()
       .default(0)
-      .describe('Observer elevation in meters above sea level. Default 0.'),
-    timezone: z
-      .string()
-      .optional()
       .describe(
-        'IANA timezone for localized output, e.g. "America/Los_Angeles". When omitted, output is UTC-only.',
+        'Observer elevation in meters above sea level. For local eclipses and meteor showers use -500 through 100000. Default 0.',
       ),
+    timezone: timezoneInput,
   }),
   output: FindEventsOutput,
   enrichment: {
@@ -343,6 +361,7 @@ export const findEventsTool = tool('astronomy_find_events', {
       ),
   },
   errors: [
+    invalidElevation,
     {
       reason: 'incomplete_observer',
       code: JsonRpcErrorCode.InvalidParams,
@@ -413,7 +432,7 @@ export const findEventsTool = tool('astronomy_find_events', {
 
   handler(input, ctx) {
     const svc = getEphemerisService();
-    const timezone = svc.resolveTimezone(input.timezone ?? getServerConfig().defaultTimezone);
+    const timezone = svc.resolveTimezone(input.timezone || getServerConfig().defaultTimezone);
     const start = svc.resolveTime(input.start);
 
     const hasLatitude = typeof input.latitude === 'number';
@@ -429,6 +448,9 @@ export const findEventsTool = tool('astronomy_find_events', {
         'incomplete_observer',
         `Observer ${hasLatitude ? 'latitude' : 'longitude'} was supplied without ${hasLatitude ? 'longitude' : 'latitude'}.`,
       );
+    }
+    if (hasObserver && OBSERVER_EVENTS.has(input.event) && !isModeledElevation(input.elevation)) {
+      throw ctx.fail('invalid_elevation');
     }
     if (BODY_EVENTS.has(input.event) && !input.body) {
       throw ctx.fail('body_required');
@@ -495,6 +517,7 @@ export const findEventsTool = tool('astronomy_find_events', {
         ...(r.contactAltitudesDegrees
           ? { contact_altitudes_degrees: r.contactAltitudesDegrees }
           : {}),
+        ...(r.contactAzimuthsDegrees ? { contact_azimuths_degrees: r.contactAzimuthsDegrees } : {}),
         ...(r.contacts ? { contacts: r.contacts } : {}),
         ...(r.contactsLocal ? { contacts_local: r.contactsLocal } : {}),
         ...(r.peakLatitudeDegrees !== undefined
@@ -516,6 +539,8 @@ export const findEventsTool = tool('astronomy_find_events', {
         ...(r.distanceAu !== undefined ? { distance_au: r.distanceAu } : {}),
         ...(r.shower ? { shower: r.shower } : {}),
         ...(r.showerCode ? { shower_code: r.showerCode } : {}),
+        ...(r.zhrHasPlus !== undefined ? { zhr_has_plus: r.zhrHasPlus } : {}),
+        ...(r.calendarEdition !== undefined ? { calendar_edition: r.calendarEdition } : {}),
         ...(r.zhr !== undefined ? { zhr: r.zhr } : {}),
         ...(r.radiantRaHours !== undefined ? { radiant_ra_hours: r.radiantRaHours } : {}),
         ...(r.radiantDecDegrees !== undefined ? { radiant_dec_degrees: r.radiantDecDegrees } : {}),
@@ -567,7 +592,8 @@ export const findEventsTool = tool('astronomy_find_events', {
       if (e.apsis_kind) lines.push(`**Apsis:** ${e.apsis_kind}`);
       if (e.distance_km !== undefined) lines.push(`**Distance:** ${num(e.distance_km, 0, ' km')}`);
       if (e.distance_au !== undefined) lines.push(`**Distance:** ${sig(e.distance_au, 6, ' AU')}`);
-      if (e.zhr !== undefined) lines.push(`**ZHR:** ${e.zhr}`);
+      if (e.zhr !== undefined)
+        lines.push(`**ZHR:** ${e.zhr}${e.zhr_has_plus ? '+' : ''} (IMO ${e.calendar_edition})`);
       const radiant = [
         e.radiant_ra_hours !== undefined ? `RA ${num(e.radiant_ra_hours, 2, 'h')}` : '',
         e.radiant_dec_degrees !== undefined ? `Dec ${num(e.radiant_dec_degrees, 1, '°')}` : '',
@@ -597,9 +623,11 @@ export const findEventsTool = tool('astronomy_find_events', {
         if (parts.length > 0) lines.push(`**Contacts:** ${parts.join(', ')}`);
       }
       if (e.contact_altitudes_degrees) {
-        const parts = Object.entries(e.contact_altitudes_degrees).map(
-          ([phase, altitude]) => `${phase} ${altitude === null ? 'none' : num(altitude, 1, '°')}`,
-        );
+        const parts = Object.entries(e.contact_altitudes_degrees).map(([phase, altitude]) => {
+          const azimuth = e.contact_azimuths_degrees?.[phase];
+          const direction = typeof azimuth === 'number' ? ` az ${num(azimuth, 1, '°')}` : '';
+          return `${phase} ${altitude === null ? 'none' : num(altitude, 1, '°')}${direction}`;
+        });
         if (parts.length > 0) lines.push(`**Contact altitudes:** ${parts.join(', ')}`);
       }
     }
