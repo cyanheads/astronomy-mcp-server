@@ -6,7 +6,7 @@
     "url": "https://github.com/cyanheads/astronomy-mcp-server",
     "source": "github"
   },
-  "version": "0.5.3",
+  "version": "0.6.0",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/astronomy-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.5.3",
+      "version": "0.6.0",
       "environmentVariables": [
         {
           "name": "MCP_LOG_LEVEL",
@@ -30,7 +30,7 @@
         },
         {
           "name": "ASTRONOMY_ENABLE_HORIZONS",
-          "description": "Register the astronomy_get_ephemeris tool, which fetches small-body and spacecraft ephemerides from JPL Horizons. Off by default; the core is keyless and offline.",
+          "description": "Register astronomy_get_ephemeris (JPL Horizons) and astronomy_find_close_approaches (JPL CAD). Off by default. The core is keyless and offline.",
           "format": "string",
           "isRequired": false,
           "default": "false"
@@ -58,7 +58,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/astronomy-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.5.3",
+      "version": "0.6.0",
       "environmentVariables": [
         {
           "name": "MCP_TRANSPORT_TYPE",
@@ -103,7 +103,7 @@
         },
         {
           "name": "ASTRONOMY_ENABLE_HORIZONS",
-          "description": "Register the astronomy_get_ephemeris tool, which fetches small-body and spacecraft ephemerides from JPL Horizons. Off by default; the core is keyless and offline.",
+          "description": "Register astronomy_get_ephemeris (JPL Horizons) and astronomy_find_close_approaches (JPL CAD). Off by default. The core is keyless and offline.",
           "format": "string",
           "isRequired": false,
           "default": "false"

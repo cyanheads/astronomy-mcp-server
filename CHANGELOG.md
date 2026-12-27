@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-27 · ⚠️ Breaking
+
+Find an Earth encounter, send its designation to Horizons and check the observing conditions from a specific site.
+
 ## [0.5.3](changelog/0.5.x/0.5.3.md) — 2026-12-20
 
 Horizons pages reserve one row for continuation, and principal lunar phase names apply within 6° of each quarter.

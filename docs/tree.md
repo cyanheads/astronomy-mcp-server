@@ -1,6 +1,6 @@
 # astronomy-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 04:16:36
+Generated on: 2026-12-27 16:14:31
 
 ```text
 astronomy-mcp-server/
@@ -29,6 +29,7 @@ astronomy-mcp-server/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
+│   ├── 0.6.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -137,7 +138,6 @@ astronomy-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -155,6 +155,7 @@ astronomy-mcp-server/
 │   │   │       └── body.resource.ts
 │   │   └── tools/
 │   │       ├── definitions/
+│   │       │   ├── find-close-approaches.tool.ts
 │   │       │   ├── find-events.tool.ts
 │   │       │   ├── get-ephemeris.tool.ts
 │   │       │   ├── get-moon-phase.tool.ts
@@ -162,7 +163,9 @@ astronomy-mcp-server/
 │   │       │   ├── get-satellite-passes.tool.ts
 │   │       │   ├── get-sky-position.tool.ts
 │   │       │   └── list-visible.tool.ts
-│   │       └── format-numbers.ts
+│   │       ├── format-numbers.ts
+│   │       ├── observer-inputs.ts
+│   │       └── position-target.ts
 │   ├── services/
 │   │   ├── ephemeris/
 │   │   │   ├── body-data.ts
@@ -170,12 +173,20 @@ astronomy-mcp-server/
 │   │   │   ├── iso-time.ts
 │   │   │   ├── meteor-showers.ts
 │   │   │   ├── moon-phase-name.ts
+│   │   │   ├── observer-elevation.ts
 │   │   │   ├── rise-set-horizon.ts
 │   │   │   ├── star-catalog.ts
+│   │   │   ├── target-observation.ts
 │   │   │   └── types.ts
 │   │   ├── horizons/
+│   │   │   ├── designation-errors.ts
 │   │   │   ├── horizons-service.ts
 │   │   │   └── types.ts
+│   │   ├── jpl/
+│   │   │   ├── approach-time.ts
+│   │   │   ├── close-approaches.ts
+│   │   │   ├── designation.ts
+│   │   │   └── jpl-client.ts
 │   │   └── satellite/
 │   │       ├── satellite-service.ts
 │   │       └── types.ts
@@ -191,14 +202,23 @@ astronomy-mcp-server/
 │   ├── scripts/
 │   │   └── packaging-regexes.test.ts
 │   ├── services/
+│   │   ├── designation.test.ts
 │   │   ├── ephemeris-service.test.ts
+│   │   ├── jpl-client.test.ts
 │   │   └── meteor-showers.test.ts
 │   └── tools/
+│       ├── close-approaches.test.ts
 │       ├── core-tools-errors.test.ts
 │       ├── core-tools.test.ts
 │       ├── error-contract-coverage.test.ts
 │       ├── extension-formatting.test.ts
-│       └── extension-tools.test.ts
+│       ├── extension-tools.test.ts
+│       ├── horizons-designations.test.ts
+│       ├── horizons-rows.test.ts
+│       ├── observer-inputs.test.ts
+│       ├── position-geometry.test.ts
+│       ├── quarter-and-event-data.test.ts
+│       └── satellite-epoch.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes
