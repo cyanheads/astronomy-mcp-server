@@ -14,7 +14,9 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { num } from '@/mcp-server/tools/format-numbers.js';
+import { invalidElevation, timezoneInput } from '@/mcp-server/tools/observer-inputs.js';
 import { getEphemerisService } from '@/services/ephemeris/ephemeris-service.js';
+import { isModeledElevation } from '@/services/ephemeris/observer-elevation.js';
 import { getSatelliteService } from '@/services/satellite/satellite-service.js';
 
 /** Days searched per call; a larger `days` is served this many with a resume notice. */
@@ -29,6 +31,11 @@ export const SatellitePassesOutput = z.object({
     .string()
     .optional()
     .describe("Satellite name as CelesTrak catalogs it (the element set's OBJECT_NAME)."),
+  element_set_epoch_utc: z
+    .string()
+    .describe(
+      'Reference epoch of the orbital elements used for this search in ISO 8601 UTC, preserving the fractional seconds published by CelesTrak.',
+    ),
   resolved_from_name: z
     .string()
     .optional()
@@ -56,19 +63,19 @@ export const SatellitePassesOutput = z.object({
             .string()
             .optional()
             .describe(
-              'Rise time in observer-local time, present only when a timezone was supplied.',
+              'Rise time in observer-local time, present only when an explicit or configured timezone applies.',
             ),
           peak_local: z
             .string()
             .optional()
             .describe(
-              'Peak time in observer-local time, present only when a timezone was supplied.',
+              'Peak time in observer-local time, present only when an explicit or configured timezone applies.',
             ),
           set_local: z
             .string()
             .optional()
             .describe(
-              'Set time in observer-local time, present only when a timezone was supplied.',
+              'Set time in observer-local time, present only when an explicit or configured timezone applies.',
             ),
           peak_altitude_degrees: z
             .number()
@@ -102,13 +109,13 @@ export const SatellitePassesOutput = z.object({
             .string()
             .optional()
             .describe(
-              'Visible-stretch start in observer-local time, present only when a timezone was supplied.',
+              'Visible-stretch start in observer-local time, present only when an explicit or configured timezone applies.',
             ),
           visible_end_local: z
             .string()
             .optional()
             .describe(
-              'Visible-stretch end in observer-local time, present only when a timezone was supplied.',
+              'Visible-stretch end in observer-local time, present only when an explicit or configured timezone applies.',
             ),
           visible_start_altitude_degrees: z
             .number()
@@ -143,7 +150,7 @@ export type SatellitePassesOutputType = z.infer<typeof SatellitePassesOutput>;
 export const getSatellitePassesTool = tool('astronomy_get_satellite_passes', {
   title: 'astronomy-mcp-server: get satellite passes',
   description:
-    "Predict visible passes of a satellite (e.g. the ISS, NORAD 25544) over an observer in the next `days`. Identify the satellite by exactly one of `norad_id` or `name` — supplying both, or neither, is rejected. A few well-known common names resolve directly to their catalog numbers, ignoring case: ISS or International Space Station (25544), Hubble, Hubble Space Telescope, or HST (20580), and Tiangong, CSS, or Chinese Space Station (48274). Any other `name` is matched as a case-insensitive substring of CelesTrak's catalog names, so it resolves only when it picks out a single object: a broader query comes back with the matching objects and their catalog numbers to choose from. Either way the result echoes the query that resolved it as `resolved_from_name`. Fetches the object's current GP element set from CelesTrak, propagates it with SGP4 in-process, and returns each pass's rise, peak, and set times with azimuths and the peak elevation, plus the stretch of the pass visible to the naked eye: `visible_start_utc` through `visible_end_utc`, with the elevation and azimuth at each end. A pass is returned when that visible stretch — the satellite above the horizon and sunlit while the Sun is below −6° for the observer — reaches 10° elevation, wherever in the pass it falls. `sunlit` reports illumination at the peak instant, so it is false on a pass seen only before it enters Earth's shadow or after it leaves. Rise, set, and the visible-stretch edges are within 1 s of the true instants; the peak is the highest sample of a 30-second scan. Every returned pass rises in the requested window or in the 30 s before `start`: a pass up longer than that at `start` is omitted rather than reported with `start` as its rise, so back up `start` to see it, while a pass still up when the window ends is reported through its actual set. Searches at most 10 days per call: a larger `days`, up to 30, searches the first 10 and returns a notice naming the exact `start` and `days` that continue the search with no pass repeated or skipped, while that start stays within about a month of the element set's epoch. A `start` further than about a month from the element set's epoch is rejected as out of range on that distance alone, and an element set that will not propagate to a window inside that horizon is rejected as a reentry — so an empty `passes` means only that nothing was visible. CelesTrak publishes only current element sets, so in practice `start` must be within about a month of today. NORAD catalog numbers and catalog names are found at celestrak.org or heavens-above.com. This is a gated, network-backed extension (CelesTrak is keyless but rate-limited; element sets are cached briefly). Default elevation 0 m; pass an IANA timezone for observer-local pass times.",
+    "Predict visible passes of a satellite (e.g. the ISS, NORAD 25544) over an observer in the next `days`. Identify the satellite by exactly one of `norad_id` or `name` — supplying both, or neither, is rejected. A few well-known common names resolve directly to their catalog numbers, ignoring case: ISS or International Space Station (25544), Hubble, Hubble Space Telescope, or HST (20580), and Tiangong, CSS, or Chinese Space Station (48274). Any other `name` is matched as a case-insensitive substring of CelesTrak's catalog names, so it resolves only when it picks out a single object: a broader query comes back with the matching objects and their catalog numbers to choose from. Either way the result echoes the query that resolved it as `resolved_from_name`. Returns the orbital elements’ reference instant as `element_set_epoch_utc`. Predictions generally lose accuracy farther from this epoch, especially in low orbits affected by drag or maneuvers. Fetches the object's current GP element set from CelesTrak, propagates it with SGP4 in-process, and returns each pass's rise, peak, and set times with azimuths and the peak elevation, plus the stretch of the pass visible to the naked eye: `visible_start_utc` through `visible_end_utc`, with the elevation and azimuth at each end. A pass is returned when that visible stretch — the satellite above the horizon and sunlit while the Sun is below −6° for the observer — reaches 10° elevation, wherever in the pass it falls. `sunlit` reports illumination at the peak instant, so it is false on a pass seen only before it enters Earth's shadow or after it leaves. Rise, set, and the visible-stretch edges are within 1 s of the true instants; the peak is the highest sample of a 30-second scan. Every returned pass rises in the requested window or in the 30 s before `start`: a pass up longer than that at `start` is omitted rather than reported with `start` as its rise, so back up `start` to see it, while a pass still up when the window ends is reported through its actual set. Searches at most 10 days per call: a larger `days`, up to 30, searches the first 10 and returns a notice naming the exact `start` and `days` that continue the search with no pass repeated or skipped, while that start stays within about a month of the element set's epoch. A `start` further than about a month from the element set's epoch is rejected as out of range on that distance alone, and an element set that will not propagate to a window inside that horizon is rejected as a reentry — so an empty `passes` means only that nothing was visible. CelesTrak publishes only current element sets, so in practice `start` must be within about a month of today. NORAD catalog numbers and catalog names are found at celestrak.org or heavens-above.com. This is a gated, network-backed extension (CelesTrak is keyless but rate-limited; element sets are cached briefly). Default elevation 0 m; pass an IANA timezone for observer-local pass times.",
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z
     .object({
@@ -174,7 +181,9 @@ export const getSatellitePassesTool = tool('astronomy_get_satellite_passes', {
       elevation: z
         .number()
         .default(0)
-        .describe('Observer elevation in meters above sea level. Default 0.'),
+        .describe(
+          'Observer elevation in meters above sea level. Use -500 through 100000. Default 0.',
+        ),
       days: z
         .number()
         .int()
@@ -182,7 +191,7 @@ export const getSatellitePassesTool = tool('astronomy_get_satellite_passes', {
         .max(SATELLITE_DAYS_CEILING)
         .default(7)
         .describe(
-          `Number of days ahead to search for passes. Default 7. At most ${SATELLITE_DAYS_PER_CALL} are searched per call; a value up to ${SATELLITE_DAYS_CEILING} searches the first ${SATELLITE_DAYS_PER_CALL} with a notice naming the \`start\` and \`days\` that continue the search.`,
+          `Number of days ahead to search for passes. Default 7. At most ${SATELLITE_DAYS_PER_CALL} are searched per call; a value up to ${SATELLITE_DAYS_CEILING} searches the first ${SATELLITE_DAYS_PER_CALL} or fewer if requested. For longer searches a notice gives the next \`start\` and \`days\` or explains why the epoch window prevents continuation.`,
         ),
       start: z
         .string()
@@ -190,12 +199,7 @@ export const getSatellitePassesTool = tool('astronomy_get_satellite_passes', {
         .describe(
           "Search start as an ISO 8601 UTC string, within about a month of the current element set's epoch — for a tracked object that epoch is hours old, so in practice within about a month of today. A start further out is rejected rather than answered from elements that no longer describe the orbit. Defaults to now. A value with no zone designator is read as UTC, not the local zone of the server process.",
         ),
-      timezone: z
-        .string()
-        .optional()
-        .describe(
-          'IANA timezone for localized pass times, e.g. "America/Los_Angeles". When omitted, output is UTC-only.',
-        ),
+      timezone: timezoneInput,
     })
     /**
      * Strictness is declared here rather than left to `tool()`, which applies its own
@@ -231,6 +235,7 @@ export const getSatellitePassesTool = tool('astronomy_get_satellite_passes', {
       ),
   },
   errors: [
+    invalidElevation,
     {
       reason: 'invalid_time',
       code: JsonRpcErrorCode.InvalidParams,
@@ -336,7 +341,8 @@ export const getSatellitePassesTool = tool('astronomy_get_satellite_passes', {
         'Identify the satellite with exactly one of `norad_id` or `name`.',
       );
     }
-    const timezone = ephSvc.resolveTimezone(input.timezone ?? getServerConfig().defaultTimezone);
+    if (!isModeledElevation(input.elevation)) throw ctx.fail('invalid_elevation');
+    const timezone = ephSvc.resolveTimezone(input.timezone || getServerConfig().defaultTimezone);
     /**
      * resolveTime() validates the instant (invalid_time / time_out_of_range) and returns
      * now when start is omitted — an Invalid Date here would yield NaN SGP4 positions and a
@@ -390,6 +396,7 @@ export const getSatellitePassesTool = tool('astronomy_get_satellite_passes', {
     const out: SatellitePassesOutputType = {
       norad_id: result.noradId,
       satellite_name: result.satelliteName,
+      element_set_epoch_utc: result.elementSetEpochUtc,
       ...(nameQuery ? { resolved_from_name: nameQuery } : {}),
       passes: result.passes.map((p) => ({
         rise_utc: p.riseUtc,
@@ -421,7 +428,7 @@ export const getSatellitePassesTool = tool('astronomy_get_satellite_passes', {
     const lines: string[] = [];
     const nameLabel = r.satellite_name ? `${escapeMarkdownInline(r.satellite_name)} ` : '';
     lines.push(
-      `## ${nameLabel}(NORAD ${r.norad_id}) — ${r.passes.length} visible pass${r.passes.length === 1 ? '' : 'es'}`,
+      `## ${nameLabel}(NORAD ${r.norad_id}) — ${r.passes.length} visible pass${r.passes.length === 1 ? '' : 'es'} · epoch ${r.element_set_epoch_utc}`,
     );
     if (r.resolved_from_name)
       lines.push(`Resolved from the name query "${escapeMarkdownInline(r.resolved_from_name)}".`);

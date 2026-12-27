@@ -17,6 +17,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { bodyResource } from '@/mcp-server/resources/definitions/body.resource.js';
+import { findCloseApproachesTool } from '@/mcp-server/tools/definitions/find-close-approaches.tool.js';
 import { findEventsTool } from '@/mcp-server/tools/definitions/find-events.tool.js';
 import { getEphemerisTool } from '@/mcp-server/tools/definitions/get-ephemeris.tool.js';
 import { getMoonPhaseTool } from '@/mcp-server/tools/definitions/get-moon-phase.tool.js';
@@ -52,6 +53,11 @@ interface ContractCase {
 }
 
 const CONTRACT_CASES: ContractCase[] = [
+  {
+    name: 'astronomy_find_close_approaches',
+    errors: findCloseApproachesTool.errors,
+    handler: findCloseApproachesTool.handler,
+  },
   {
     name: 'astronomy_get_sky_position',
     errors: getSkyPositionTool.errors,

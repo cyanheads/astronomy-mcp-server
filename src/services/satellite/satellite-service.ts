@@ -540,7 +540,10 @@ export class SatelliteService {
 
     const windowEnd = new Date(start.getTime() + totalSteps * STEP_SECONDS * 1000);
     const resumeAt = new Date(windowEnd.getTime() + STEP_SECONDS * 1000);
+    // GP JSON omits the UTC designator. A Date round trip would discard sub-millisecond digits.
+    const epoch = elements.omm.EPOCH;
     return {
+      elementSetEpochUtc: epoch.endsWith('Z') ? epoch : `${epoch}Z`,
       noradId: elements.noradId,
       satelliteName: elements.name,
       passes,

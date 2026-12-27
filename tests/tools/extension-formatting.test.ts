@@ -28,6 +28,7 @@ describe('extension formatter text fidelity', () => {
     const result = {
       norad_id: 25544,
       satellite_name: 'A*p*',
+      element_set_epoch_utc: '2024-01-01T12:00:00.000000Z',
       resolved_from_name: '`ISS`',
       passes: [],
     };
@@ -35,7 +36,7 @@ describe('extension formatter text fidelity', () => {
 
     expect(block).toEqual({
       type: 'text',
-      text: '## A\\*p\\* (NORAD 25544) — 0 visible passes\nResolved from the name query "\\`ISS\\`".\nNo visible passes in the window searched (sunlit satellite over a dark sky, reaching 10°).',
+      text: '## A\\*p\\* (NORAD 25544) — 0 visible passes · epoch 2024-01-01T12:00:00.000000Z\nResolved from the name query "\\`ISS\\`".\nNo visible passes in the window searched (sunlit satellite over a dark sky, reaching 10°).',
     });
     expect(result.satellite_name).toBe('A*p*');
     expect(result.resolved_from_name).toBe('`ISS`');

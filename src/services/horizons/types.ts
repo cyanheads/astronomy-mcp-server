@@ -3,7 +3,7 @@
  * @module services/horizons/types
  */
 
-import type { ConstellationRef } from '../ephemeris/types.js';
+import type { ConstellationRef, SkyCondition } from '../ephemeris/types.js';
 
 /**
  * One step of a Horizons OBSERVER ephemeris, normalized to the wire units. Every
@@ -19,7 +19,11 @@ export interface EphemerisPoint {
   decDegrees: number;
   distanceAu: number;
   magnitude: number | null;
+  moonAboveHorizon?: boolean | null;
+  moonIlluminatedFraction: number | null;
+  moonSeparationDegrees: number | null;
   raHours: number;
+  skyCondition?: SkyCondition | null;
   /**
    * Horizons quantity 23 (S-O-T), in degrees, from the request's vantage: the observer when
    * one was supplied, Earth's center otherwise. Null when the column carries no number.

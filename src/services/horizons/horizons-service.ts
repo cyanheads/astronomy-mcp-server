@@ -9,26 +9,26 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import { invalidParams, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import {
-  invalidParams,
-  McpError,
-  notFound,
-  serviceUnavailable,
-} from '@cyanheads/mcp-ts-core/errors';
-import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
-import { Constellation } from 'astronomy-engine';
-import type { ObserverInput } from '../ephemeris/types.js';
+  Body,
+  Constellation,
+  Equator,
+  Horizon,
+  KM_PER_AU,
+  Observer,
+  RAD2DEG,
+} from 'astronomy-engine';
+import { BODY_META } from '../ephemeris/body-data.js';
+import type { ObserverInput, SkyCondition } from '../ephemeris/types.js';
+import { fetchJplText, isJplInterruption } from '../jpl/jpl-client.js';
+import {
+  AMBIGUOUS_DESIGNATION_RECOVERY,
+  designationError,
+  MAX_DESIGNATION_CANDIDATES,
+  REQUEST_REJECTED_RECOVERY,
+} from './designation-errors.js';
 import type { EphemerisPoint, EphemerisResult } from './types.js';
-
-/**
- * Horizons' designation-miss signatures. A small-body index search that finds nothing
- * prints "No matches found."; one that finds several prints its "Matching small-bodies"
- * list with no ephemeris. Two date failures are deliberately absent, because the
- * designation resolved in both and blaming it would send the caller to change the one
- * input that was right: a refused START_TIME/STOP_TIME ("Cannot interpret date"), and a
- * span outside the target's data ("No ephemeris for target …", matched by `OUT_OF_SPAN`).
- */
-const DESIGNATION_MISS = /No matches found|Matching small-bodies/i;
 
 /**
  * The line Horizons prints instead of an ephemeris when a name matches several major bodies
@@ -36,16 +36,6 @@ const DESIGNATION_MISS = /No matches found|Matching small-bodies/i;
  * candidates follows, one per line, keyed by the ID number that selects each one.
  */
 const MAJOR_BODY_MULTI_MATCH = /Multiple major-bodies match string/;
-
-/** Most candidates an ambiguous-designation error lists; the message states the full count. */
-const MAX_DESIGNATION_CANDIDATES = 20;
-
-/**
- * Recovery hint for a designation matching several major bodies, byte-identical to the
- * `recovery` the tool declares for `ambiguous_designation`.
- */
-const AMBIGUOUS_DESIGNATION_RECOVERY =
-  'Re-call with designation set to the ID number of the intended body from the listed candidates — e.g. "499" for the planet Mars — or a more specific name when it is not listed.';
 
 /** One body a multi-match listed: the ID number that selects it, and the name Horizons printed. */
 interface DesignationCandidate {
@@ -143,10 +133,6 @@ const PARAMETER_INPUTS: Partial<Record<string, string>> = {
   SITE_COORD: 'the observer coordinates',
 };
 
-/** Recovery hint for a request Horizons refused, byte-identical to the tool's declared recovery. */
-const REQUEST_REJECTED_RECOVERY =
-  'Horizons refuses this request the same way on every attempt, so do not retry it unchanged: correct the input the message names — the designation as a record-resolving form such as "433;", or the start, stop, step, or observer coordinates — then call again.';
-
 /**
  * The header line naming the object Horizons resolved, e.g.
  * "Target body name: 433 Eros (A898 PA)              {source: JPL#659}". The capture is
@@ -165,6 +151,46 @@ function sunSideVisibility(code: string | undefined): EphemerisPoint['visibility
   if (code === '/L') return 'morning';
   if (code === '/T') return 'evening';
   return null;
+}
+
+const MONTHS = new Map(
+  ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'].map(
+    (name, i) => [name, String(i + 1).padStart(2, '0')],
+  ),
+);
+
+const SOLAR_FLAGS = new Map<string, SkyCondition>([
+  ['*', 'daylight'],
+  ['C', 'civil_twilight'],
+  ['N', 'nautical_twilight'],
+  ['A', 'astronomical_twilight'],
+  ['', 'dark'],
+]);
+
+/**
+ * Rise, maximum elevation, transit and set markers replace the Moon flag.
+ * Estimate the refracted upper limb only for those rows, assuming a spherical Earth.
+ */
+function moonAboveHorizon(flag: string, timeUtc: string, site: ObserverInput): boolean | null {
+  if (flag === 'm') return true;
+  if (flag === '') return false;
+  if (flag !== 'r' && flag !== 'e' && flag !== 't' && flag !== 's') return null;
+
+  const observer = new Observer(site.latitude, site.longitude, site.elevation);
+  const date = new Date(timeUtc);
+  const moon = Equator(Body.Moon, date, observer, true, true);
+  const center = Horizon(date, observer, moon.ra, moon.dec).altitude;
+  const radius = Math.asin(BODY_META.moon.meanRadiusKm / (moon.dist * KM_PER_AU)) * RAD2DEG;
+  const elevationKm = Math.max(0, site.elevation) / 1000;
+  const dip = Math.acos(6371 / (6371 + elevationKm)) * RAD2DEG;
+  return center + radius + 34 / 60 + dip >= 0;
+}
+
+/** Missing trailing cells, empty cells and Horizons' "n.a." carry no number. */
+function numeric(cell: string | undefined): number | null {
+  if (cell === undefined) return null;
+  const value = Number.parseFloat(cell);
+  return Number.isFinite(value) ? value : null;
 }
 
 export class HorizonsService {
@@ -191,21 +217,9 @@ export class HorizonsService {
 
     let text: string;
     try {
-      text = await withRetry(
-        async () => {
-          const response = await fetchWithTimeout(url, this.timeoutMs, ctx, {
-            signal: ctx.signal,
-          });
-          return response.text();
-        },
-        {
-          operation: 'HorizonsService.ephemeris',
-          context: ctx,
-          baseDelayMs: 2000,
-          signal: ctx.signal,
-        },
-      );
+      text = await fetchJplText(url, this.timeoutMs, ctx);
     } catch (err) {
+      if (isJplInterruption(err, ctx)) throw err;
       /**
        * fetchWithTimeout throws a status-mapped McpError on any non-2xx whose data
        * carries raw upstream internals (status/statusText/body plus the legacy
@@ -230,7 +244,7 @@ export class HorizonsService {
       );
     }
 
-    return this.parse(designation, step, text, !!observer, limit);
+    return this.parse(designation, step, text, observer, limit);
   }
 
   /** Build the Horizons GET URL with quoted, URL-encoded parameters. */
@@ -249,12 +263,8 @@ export class HorizonsService {
       START_TIME: `'${start}'`,
       STOP_TIME: `'${stop}'`,
       STEP_SIZE: `'${step}'`,
-      // QUANTITIES 1=astrometric ICRF RA/Dec, 9=APmag/S-brt, 20=delta/deldot, 23=S-O-T
-      // (Sun-observer-target elongation) with its /r lead/trail code. Add 4=azimuth/elevation
-      // for a topocentric observer so the response carries the alt/az columns parseRow
-      // reads when hasObserver — without it the columns shift and delta lands undefined.
-      // 23 appends its two columns after deldot and moves none of the columns before them.
-      QUANTITIES: observer ? "'1,4,9,20,23'" : "'1,9,20,23'",
+      // Keep the column order in sync with parseRow. Only a site gets azimuth/elevation.
+      QUANTITIES: observer ? "'1,4,9,20,23,25'" : "'1,9,20,23,25'",
       CSV_FORMAT: 'YES',
       ANG_FORMAT: 'DEG',
       EXTRA_PREC: 'YES',
@@ -295,7 +305,7 @@ export class HorizonsService {
     designation: string,
     step: string,
     text: string,
-    hasObserver: boolean,
+    observer: ObserverInput | undefined,
     limit: number,
   ): EphemerisResult {
     const hasBlock = text.includes('$$SOE');
@@ -328,13 +338,9 @@ export class HorizonsService {
     if (!hasBlock && MAJOR_BODY_MULTI_MATCH.test(text)) {
       throw this.ambiguousDesignation(designation, multiMatchCandidates(text));
     }
-    if (DESIGNATION_MISS.test(text) && !hasBlock) {
-      throw notFound(`JPL Horizons has no match for designation "${designation}".`, {
-        reason: 'body_not_found',
-        recovery: {
-          hint: 'Use a record-resolving form: a numbered asteroid as "<number>;" (e.g. "433;"), a periodic comet as "DES=<designation>;CAP" (e.g. "DES=1P;CAP"), or a spacecraft as its negative SPK-ID. Verify the designation at ssd.jpl.nasa.gov/tools/sbdb_lookup.html.',
-        },
-      });
+    if (!hasBlock) {
+      const refusal = designationError(designation, text);
+      if (refusal) throw refusal;
     }
 
     const soe = text.indexOf('$$SOE');
@@ -361,7 +367,7 @@ export class HorizonsService {
         truncated = true;
         break;
       }
-      const point = this.parseRow(row, hasObserver);
+      const point = this.parseRow(row, observer);
       if (point) points.push(point);
       else dropped++;
     }
@@ -425,54 +431,31 @@ export class HorizonsService {
    * Parse one CSV row (CSV_FORMAT YES). The column layout depends on whether an
    * observer was supplied, because buildUrl requests azimuth/elevation (QUANTITIES
    * '4') only for a topocentric observer:
-   *   geocentric  ('1,9,20,23'):   date, flag, flag, RA(deg), DEC(deg), APmag, S-brt, delta(AU), deldot, S-O-T(deg), /r
-   *   topocentric ('1,4,9,20,23'): date, flag, flag, RA(deg), DEC(deg), Azimuth(deg), Elevation(deg), APmag, S-brt, delta(AU), deldot, S-O-T(deg), /r
+   *   date, solar flag, lunar flag, RA, Dec, [Az, El], APmag, S-brt, delta, deldot,
+   *   S-O-T, /r, T-O-M, MN_Illu%.
    * A comet's APmag and S-brt columns are its T-mag and N-mag. Columns 1-2 are the
    * solar-presence and lunar-presence flags (`*` daylight at the site; `m` the Moon's upper
-   * limb at or above the horizon), blank at night and for a geocentric request. `/r` is a
+   * limb at or above the horizon), both blank for a geocentric request. `/r` is a
    * code, not a number — `/L`, `/T`, or `/?`.
    * Returns null for any row that does not carry a time, a position, and a distance —
    * such a row is not an ephemeris point, and the caller counts the discards. S-O-T and
    * `/r` take no part in that: a row without them is a point with both null.
    */
-  private parseRow(row: string, hasObserver: boolean): EphemerisPoint | null {
-    const cols = row.split(',').map((c) => c.trim());
-    if (cols.length < 5) return null;
+  private parseRow(row: string, observer?: ObserverInput): EphemerisPoint | null {
+    const cols = row.split(',');
+    const [, solar, lunar] = cols;
+    if (solar === undefined || lunar === undefined) return null;
     // Column 0 is the calendar date; columns 1-2 are presence flags (often blank).
-    const dateStr = cols[0];
+    const dateStr = cols[0]?.trim();
     if (!dateStr) return null;
     const time = this.parseHorizonsDate(dateStr);
     if (!time) return null;
 
-    /**
-     * After the date + two flag columns, the angular quantities begin. A column is
-     * usable only when it parses to a finite number — Horizons writes "n.a." for a
-     * quantity it cannot supply for this target, and a layout narrower than the
-     * requested one leaves trailing columns absent. Mapping every unusable column to
-     * null keeps NaN, which the output schema rejects, out of the row by construction.
-     */
-    const numeric = cols.slice(3).map((c) => {
-      const value = Number.parseFloat(c);
-      return Number.isFinite(value) ? value : null;
-    });
-
-    let idx = 0;
-    const ra = numeric[idx++];
-    const dec = numeric[idx++];
-    let azimuth: number | null = null;
-    let altitude: number | null = null;
-    if (hasObserver) {
-      azimuth = numeric[idx++] ?? null;
-      altitude = numeric[idx++] ?? null;
-    }
-    const apMag = numeric[idx++];
-    // s-brt is skipped; delta (distance AU) follows.
-    idx++; // s-brt column
-    const delta = numeric[idx++];
-    idx++; // deldot column
-    const sunElongation = numeric[idx] ?? null;
-    // The /r code beside S-O-T is text, so it is read from the raw column.
-    const sunSide = cols[3 + idx + 1];
+    const ra = numeric(cols[3]);
+    const dec = numeric(cols[4]);
+    const magnitudeIndex = observer ? 7 : 5;
+    const delta = numeric(cols[magnitudeIndex + 2]);
+    const moonPercent = numeric(cols[magnitudeIndex + 7]);
 
     // Distance is as load-bearing as the position: without it the row is not a point.
     if (ra == null || dec == null || delta == null) return null;
@@ -485,14 +468,22 @@ export class HorizonsService {
       raHours,
       decDegrees: dec,
       distanceAu: delta,
-      magnitude: apMag ?? null,
+      magnitude: numeric(cols[magnitudeIndex]),
       constellation: { abbreviation: constellation.symbol, name: constellation.name },
-      sunElongationDegrees: sunElongation,
-      visibility: sunSideVisibility(sunSide),
+      sunElongationDegrees: numeric(cols[magnitudeIndex + 4]),
+      visibility: sunSideVisibility(cols[magnitudeIndex + 5]?.trim()),
+      moonSeparationDegrees: numeric(cols[magnitudeIndex + 6]),
+      moonIlluminatedFraction: moonPercent === null ? null : moonPercent / 100,
     };
-    if (hasObserver && altitude !== null && azimuth !== null) {
-      point.altitudeDegrees = altitude;
-      point.azimuthDegrees = azimuth;
+    if (observer) {
+      point.skyCondition = SOLAR_FLAGS.get(solar.trim()) ?? null;
+      point.moonAboveHorizon = moonAboveHorizon(lunar.trim(), time, observer);
+      const azimuth = numeric(cols[5]);
+      const altitude = numeric(cols[6]);
+      if (altitude !== null && azimuth !== null) {
+        point.altitudeDegrees = altitude;
+        point.azimuthDegrees = azimuth;
+      }
     }
     return point;
   }
@@ -517,22 +508,8 @@ export class HorizonsService {
       const d = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(cleaned) ? cleaned : `${cleaned}Z`);
       return Number.isNaN(d.getTime()) ? null : d.toISOString();
     }
-    const months: Record<string, string> = {
-      Jan: '01',
-      Feb: '02',
-      Mar: '03',
-      Apr: '04',
-      May: '05',
-      Jun: '06',
-      Jul: '07',
-      Aug: '08',
-      Sep: '09',
-      Oct: '10',
-      Nov: '11',
-      Dec: '12',
-    };
     const [, year, monName, day, hh, mm, ss, fraction] = match;
-    const monNum = monName ? months[monName] : undefined;
+    const monNum = monName ? MONTHS.get(monName) : undefined;
     if (!monNum) return null;
     const iso = `${year}-${monNum}-${day}T${hh}:${mm}:${ss ?? '00'}Z`;
     const d = new Date(iso);
@@ -540,7 +517,8 @@ export class HorizonsService {
     // Added to the epoch rather than written into the string, so a fraction that rounds up
     // to a whole second carries into the next minute instead of naming second 60.
     const ms = fraction === undefined ? 0 : Math.round(Number(`0.${fraction}`) * 1000);
-    return new Date(d.getTime() + ms).toISOString();
+    if (ms) d.setTime(d.getTime() + ms);
+    return d.toISOString();
   }
 }
 

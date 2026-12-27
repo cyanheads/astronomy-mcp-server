@@ -2,8 +2,8 @@
 /**
  * @fileoverview astronomy-mcp-server MCP server entry point. Computes observational
  *   astronomy in-process via astronomy-engine — apparent positions, rise/set, moon
- *   phases, eclipses, seasons, and a "what's up tonight" workflow. Two HTTP-backed
- *   extensions (JPL Horizons ephemerides, CelesTrak satellite passes) register only
+ *   phases, eclipses, seasons, and a "what's up tonight" workflow. Three HTTP-backed
+ *   extensions (JPL ephemerides and close approaches, CelesTrak satellite passes) register only
  *   when their config gate is enabled, so the default deployment is keyless and offline.
  * @module index
  */
@@ -12,6 +12,7 @@ import { createApp } from '@cyanheads/mcp-ts-core';
 import { getServerConfig } from './config/server-config.js';
 import { stargazingPlanPrompt } from './mcp-server/prompts/definitions/stargazing-plan.prompt.js';
 import { bodyResource } from './mcp-server/resources/definitions/body.resource.js';
+import { findCloseApproachesTool } from './mcp-server/tools/definitions/find-close-approaches.tool.js';
 import { findEventsTool } from './mcp-server/tools/definitions/find-events.tool.js';
 import { getEphemerisTool } from './mcp-server/tools/definitions/get-ephemeris.tool.js';
 import { getMoonPhaseTool } from './mcp-server/tools/definitions/get-moon-phase.tool.js';
@@ -21,6 +22,7 @@ import { getSkyPositionTool } from './mcp-server/tools/definitions/get-sky-posit
 import { listVisibleTool } from './mcp-server/tools/definitions/list-visible.tool.js';
 import { initEphemerisService } from './services/ephemeris/ephemeris-service.js';
 import { initHorizonsService } from './services/horizons/horizons-service.js';
+import { disposeJplClient } from './services/jpl/jpl-client.js';
 import { initSatelliteService } from './services/satellite/satellite-service.js';
 
 const cfg = getServerConfig();
@@ -34,9 +36,9 @@ const coreTools = [
   listVisibleTool,
 ];
 
-/** The two HTTP-backed extension tools — registered only when their gate is on. */
+/** Gate JPL and CelesTrak independently so the default installation stays offline. */
 const extensionTools = [
-  ...(cfg.enableHorizons ? [getEphemerisTool] : []),
+  ...(cfg.enableHorizons ? [getEphemerisTool, findCloseApproachesTool] : []),
   ...(cfg.enableSatellites ? [getSatellitePassesTool] : []),
 ];
 
@@ -46,8 +48,8 @@ await createApp({
   usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   /**
    * Declared here rather than left to the `auto` default so the posture travels with the
-   * source instead of with whatever the deployment happens to export. Every tool is a pure
-   * function of its arguments — no handler calls `ctx.requestInput` — so the only thing
+   * source instead of with whatever the deployment happens to export. No handler
+   * calls `ctx.requestInput`, so the only thing
    * `stateless` gives up is the 2025-era multi-round-trip shim nothing here would use. Not
    * `require: 'stateful'`: there is no capability to fail startup over. `MCP_SESSION_MODE`
    * still wins when it carries a meaningful value, which is how an operator overrides this.
@@ -56,7 +58,7 @@ await createApp({
   /** The published `skills/` tree, served over the MCP Skills extension; resolved against the application root. */
   skills: 'skills',
   instructions:
-    'Observer location is latitude/longitude in decimal degrees plus optional elevation; times are ISO 8601 UTC and default to now. This server does not geocode — resolve a place name to coordinates upstream (e.g. via openstreetmap) and a timezone via reference-data, then pass `timezone` to receive observer-local times. astronomy_list_visible is the one-call "what is up now" answer. The astronomy_get_ephemeris (small bodies) and astronomy_get_satellite_passes tools are off by default; enable them with ASTRONOMY_ENABLE_HORIZONS / ASTRONOMY_ENABLE_SATELLITES.',
+    'Observer location is latitude/longitude in decimal degrees plus optional elevation; times are ISO 8601 UTC and default to now. This server does not geocode — resolve a place name to coordinates upstream (e.g. via openstreetmap) and a timezone via reference-data, then pass `timezone` to receive observer-local times. astronomy_list_visible is the one-call "what is up now" answer. For a fixed J2000 direction pass ra_hours and dec_degrees to astronomy_get_sky_position or astronomy_get_rise_set. ASTRONOMY_ENABLE_HORIZONS enables astronomy_find_close_approaches and astronomy_get_ephemeris. Pass ephemeris_designation from a close approach to the latter as designation. ASTRONOMY_ENABLE_SATELLITES enables astronomy_get_satellite_passes. Both gates default to off.',
   /**
    * Every catalog a client can list here is decided once, at startup: the tool array is
    * fixed by the two gates read above, and the resource, template, and prompt sets are
@@ -83,6 +85,7 @@ await createApp({
       initSatelliteService(cfg.celestrakBaseUrl, cfg.requestTimeoutMs, cfg.tleCacheTtlMs);
     }
   },
+  teardown: disposeJplClient,
   tools: [...coreTools, ...extensionTools],
   resources: [bodyResource],
   prompts: [stargazingPlanPrompt],

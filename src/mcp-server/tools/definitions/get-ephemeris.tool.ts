@@ -8,15 +8,27 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { getServerConfig } from '@/config/server-config.js';
 import { SkyPositionOutput } from '@/mcp-server/tools/definitions/get-sky-position.tool.js';
-import { num, sig } from '@/mcp-server/tools/format-numbers.js';
+import { ListVisibleOutput } from '@/mcp-server/tools/definitions/list-visible.tool.js';
+import { num, pct, sig } from '@/mcp-server/tools/format-numbers.js';
+import { timezoneInput } from '@/mcp-server/tools/observer-inputs.js';
+import { getEphemerisService } from '@/services/ephemeris/ephemeris-service.js';
 import { parseIsoInstant } from '@/services/ephemeris/iso-time.js';
+import {
+  AMBIGUOUS_DESIGNATION_RECOVERY,
+  BODY_NOT_FOUND_RECOVERY,
+  REQUEST_REJECTED_RECOVERY,
+} from '@/services/horizons/designation-errors.js';
 import {
   getHorizonsService,
   OUTPUT_LENGTH_RECOVERY,
 } from '@/services/horizons/horizons-service.js';
+import { matchesTarget, parseDesignation } from '@/services/jpl/designation.js';
+import { PACER_SHED_ERROR } from '@/services/jpl/jpl-client.js';
 
 const DEFAULT_PAGE_LIMIT = 200;
+const DEFAULT_STEP = '1h';
 
 /** Reserve one of Horizons' 90,000 inclusive samples for continuation detection. */
 const MAX_PAGE_LIMIT = 89_999;
@@ -166,15 +178,19 @@ export const EphemerisOutput = z.object({
       z
         .object({
           time_utc: z.string().describe('Step instant in ISO 8601 UTC.'),
+          time_local: z
+            .string()
+            .optional()
+            .describe('Same instant with the local UTC offset, present when a timezone applies.'),
           ra_hours: z
             .number()
             .describe(
-              'Right ascension in sidereal hours [0,24), astrometric ICRF (J2000) as JPL Horizons reports it — the frame of modern star charts, not the apparent of-date right ascension astronomy_get_sky_position returns. The two differ by precession, nutation, and aberration, a gap that grows with distance from the year 2000.',
+              'Right ascension in sidereal hours [0,24), astrometric ICRF (J2000) as JPL Horizons reports it — not the apparent of-date right ascension astronomy_get_sky_position returns. Pass ra_hours and dec_degrees to astronomy_get_sky_position or astronomy_get_rise_set for a single fixed direction without orbit tracking.',
             ),
           dec_degrees: z
             .number()
             .describe(
-              'Declination in degrees [-90,90], astrometric ICRF (J2000), the same frame as ra_hours.',
+              'Declination in degrees [-90,90], astrometric ICRF (J2000), the same frame as ra_hours. Use both together in astronomy_get_sky_position or astronomy_get_rise_set for a single fixed direction without orbit tracking.',
             ),
           distance_au: z.number().describe('Observer-to-body distance in astronomical units.'),
           magnitude: z
@@ -196,6 +212,31 @@ export const EphemerisOutput = z.object({
             .describe(
               "Whether the body sits in the morning or evening sky, from the /r code Horizons prints beside S-O-T: morning when the body leads the Sun (/L — it rises and sets before the Sun), evening when it trails (/T — it rises and sets after). Null when Horizons reports it aligned with the Sun's center (/?), as for the Sun itself, or prints no code. Horizons judges lead and trail by Earth's daily rotation, so for a body nearly opposite the Sun this can differ from the ecliptic-longitude rule astronomy_find_events uses for max_elongation.",
             ),
+          moon_separation_degrees: z
+            .number()
+            .nullable()
+            .describe(
+              'Target-observer-Moon angle in degrees from Horizons (T-O-M), from the site or Earth’s center. Null when unavailable.',
+            ),
+          moon_illuminated_fraction: z
+            .number()
+            .nullable()
+            .describe(
+              'Fraction of the Moon’s disk illuminated as seen from the site or Earth’s center (MN_Illu% divided by 100). Null when unavailable.',
+            ),
+          sky_condition: ListVisibleOutput.shape.sky_condition
+            .nullable()
+            .optional()
+            .describe(
+              'Horizons solar presence at the observer’s site. Omitted for geocentric rows and null for an unknown flag.',
+            ),
+          moon_above_horizon: z
+            .boolean()
+            .nullable()
+            .optional()
+            .describe(
+              'Whether the Moon’s refracted upper limb reaches the site horizon. When target events replace the Horizons flag, estimated from the topocentric upper limb with 34 arcminutes of refraction and spherical horizon dip above sea level (Earth radius 6371 km). Omitted for geocentric rows and null for an unknown flag.',
+            ),
           altitude_degrees: z
             .number()
             .optional()
@@ -210,7 +251,7 @@ export const EphemerisOutput = z.object({
             ),
         })
         .describe(
-          'One ephemeris step: position, constellation, angle from the Sun, and, with an observer, alt/az.',
+          'One ephemeris step with position, constellation, Sun and Moon angles, and lunar illumination. Site rows add alt/az, sky condition and Moon visibility.',
         ),
     )
     .describe('Time-series of positions, one per step, in chronological order.'),
@@ -220,14 +261,14 @@ export type EphemerisOutputType = z.infer<typeof EphemerisOutput>;
 
 export const getEphemerisTool = tool('astronomy_get_ephemeris', {
   title: 'astronomy-mcp-server: get small-body ephemeris',
-  description: `Fetch a time-series ephemeris for a small body (asteroid or comet) or spacecraft from JPL Horizons — RA/Dec, distance, apparent magnitude, the constellation, and the angle from the Sun with its morning or evening side over a span, optionally with observer-relative altitude/azimuth. RA/Dec are astrometric ICRF (J2000), the frame of modern star charts, so they differ from the apparent of-date values astronomy_get_sky_position returns by precession, nutation, and aberration — a gap that grows with distance from the year 2000. This covers objects the in-process major-body set cannot. The designation is passed to Horizons verbatim, so it must be in a form Horizons resolves to a single record: a numbered asteroid takes a trailing-semicolon record lookup (e.g. "433;" for Eros, "1;" for Ceres), and a periodic comet takes the DES + closest-apparition form (e.g. "DES=1P;CAP" for Halley). Spacecraft take their negative SPK-ID. Anything else goes through the Horizons name search: a bare name matching nothing (e.g. "433 Eros") or several records (e.g. "1P/Halley") is rejected, but one matching a single object succeeds even when that object is not the one meant — "Eros" resolves to Kerberos, a moon of Pluto — so compare \`target_name\`, the object Horizons resolved, with the one intended. A major-body name matching several bodies (e.g. "Mars") is rejected with the ID number of each body it matched — pass one, such as "499" for the planet. \`start\` and \`stop\` are ISO 8601 UTC dates in the Gregorian calendar, extended before 1582, in years 0100 through 9999; \`stop\` must not be before \`start\`, and a \`stop\` equal to \`start\` returns the single row at that instant. \`step\` is a count plus a unit of m, h, d, mo, or y, such as "1d", "1h", or "10m". Supplying observer latitude/longitude yields topocentric coordinates and adds alt/az — supply both or neither. This is a gated, network-backed extension (JPL Horizons is keyless but rate-limited and best-effort). Each page defaults to ${DEFAULT_PAGE_LIMIT} rows. Set \`limit\` to choose the page size, up to ${MAX_PAGE_LIMIT}. When the span continues, the notice names the exact \`start\` for the next page and supplies the original stop if it was defaulted. Horizons includes the start instant, so using the notice avoids repeating a sample. Splitting the range into smaller adjacent spans works too; keep the same step either way so no sample is lost.`,
+  description: `Fetch a time-series ephemeris for a small body (asteroid or comet) or spacecraft from JPL Horizons — RA/Dec, distance, apparent magnitude, the constellation, and the angle from the Sun with its morning or evening side over a span, plus Moon separation and illumination. A timezone adds local times without changing UTC inputs or paging. RA/Dec are astrometric ICRF (J2000), the frame of modern star charts, so they differ from the apparent of-date values astronomy_get_sky_position returns by precession, nutation, and aberration — a gap that grows with distance from the year 2000. This covers objects the in-process major-body set cannot. Use catalog forms such as "433 Eros", "1P/Halley" and "3I/ATLAS", explicit Horizons commands or a negative spacecraft SPK-ID. Check target_name: the bare name "Eros" finds Kerberos, while "Eros;" searches small bodies only. Ambiguous names such as "Halley" or "Mars" return candidate records or IDs. \`start\` and \`stop\` are ISO 8601 UTC dates in the Gregorian calendar, extended before 1582, in years 0100 through 9999; \`stop\` must not be before \`start\`, and a \`stop\` equal to \`start\` returns the single row at that instant. \`step\` is a count plus a unit of m, h, d, mo, or y, such as "1d", "1h", or "10m". Supplying observer latitude/longitude yields topocentric coordinates and adds alt/az, sky condition and whether the Moon is up — supply both or neither. This is a gated, network-backed extension (JPL Horizons is keyless but rate-limited and best-effort). Each page defaults to ${DEFAULT_PAGE_LIMIT} rows. Set \`limit\` to choose the page size, up to ${MAX_PAGE_LIMIT}. When the span continues, the notice names the exact \`start\` for the next page and supplies the original stop if it was defaulted. Horizons includes the start instant, so using the notice avoids repeating a sample. Splitting the range into smaller adjacent spans works too; keep the same step either way so no sample is lost.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     designation: z
       .string()
       .regex(/\S/, 'designation must not be blank.')
       .describe(
-        'JPL Horizons target, passed verbatim — use a form that resolves to one record. Numbered asteroid: trailing-semicolon record lookup, e.g. "433;" (Eros), "1;" (Ceres). Periodic comet: DES + closest-apparition flag, e.g. "DES=1P;CAP" (Halley), "DES=2P;CAP" (Encke). Spacecraft: negative SPK-ID, e.g. "-48" (Hubble). A bare name like "433 Eros" (no match) or "1P/Halley" (several records) is rejected, and "Mars" (several major bodies) is rejected with their ID numbers listed — the planet is "499" — but one matching a single object succeeds even when it is not the object meant — check `target_name` in the result. Earth ("399") is rejected, being the body the observer is on, and so is a name containing an apostrophe, which the Horizons search cannot match — "6P/d\'Arrest" resolves as "DES=6P;CAP" — or any character outside printable ASCII, which Horizons refuses, such as an accent or a typographic apostrophe — "Šteins" resolves as "2867;". Look up designations at ssd.jpl.nasa.gov/tools/sbdb_lookup.html.',
+        'JPL Horizons target. Use "433 Eros", "433;" or "Eros;" for an asteroid, "1P/Halley" or "DES=1P;CAP;NOFRAG" for a periodic comet, or "-48" for Hubble. Explicit commands containing ; or = pass through unchanged. "Halley" matches multiple records. "Mars" matches multiple major bodies (planet ID "499"). Check target_name for bare names. Earth ("399") is rejected. Catalog names such as "6P/d\'Arrest" and "2867 Šteins" use their identifiers. The resulting command cannot contain an apostrophe, which the Horizons search cannot match, or a character outside printable ASCII, which Horizons refuses. Look up designations at ssd.jpl.nasa.gov/tools/sbdb_lookup.html.',
       ),
     latitude: z
       .number()
@@ -251,6 +292,7 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
       .describe(
         'Observer elevation in meters above sea level. Default 0. With latitude and longitude it must be greater than -20000 and less than 40000000 — the observer altitudes Horizons accepts; a geocentric request ignores it.',
       ),
+    timezone: timezoneInput,
     start: z
       .string()
       .optional()
@@ -265,7 +307,7 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
       ),
     step: z
       .string()
-      .default('1h')
+      .default(DEFAULT_STEP)
       .describe(
         'Step size as a positive count up to 2147483647 plus a unit of m (minutes), h (hours), d (days), mo (months), or y (years), e.g. "10m", "1h", "1d". Default "1h".',
       ),
@@ -301,6 +343,14 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
       ),
   },
   errors: [
+    PACER_SHED_ERROR,
+    {
+      reason: 'invalid_timezone',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'The timezone is not an IANA zone this runtime knows.',
+      recovery: 'Pass a valid IANA timezone like America/Los_Angeles or UTC.',
+      thrownBy: 'service',
+    },
     {
       reason: 'invalid_time',
       code: JsonRpcErrorCode.InvalidParams,
@@ -349,17 +399,14 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
     {
       reason: 'body_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'JPL Horizons has no match for the designation, the designation is ambiguous (a bare comet name matches multiple apparition records), it contains an apostrophe, which the Horizons search cannot match (e.g. "6P/d\'Arrest"), or it contains a character outside printable ASCII, which Horizons refuses (e.g. "Šteins", "6P/d’Arrest").',
-      recovery:
-        'Use a record-resolving form: a numbered asteroid as "<number>;" (e.g. "433;"), a periodic comet as "DES=<designation>;CAP" (e.g. "DES=1P;CAP"), or a spacecraft as its negative SPK-ID. Verify the designation at ssd.jpl.nasa.gov/tools/sbdb_lookup.html.',
+      when: 'JPL Horizons has no match, the catalog name conflicts with the resolved target, or the command contains an apostrophe, which the Horizons search cannot match, or a character outside printable ASCII, which Horizons refuses.',
+      recovery: BODY_NOT_FOUND_RECOVERY,
     },
     {
       reason: 'ambiguous_designation',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A major-body or spacecraft name matches several Horizons bodies (e.g. "Mars" matches the planet, its barycenter, and spacecraft). The message lists the candidates with their ID numbers, at most 20, and names the total when there are more.',
-      // Verbatim the hint HorizonsService throws with.
-      recovery:
-        'Re-call with designation set to the ID number of the intended body from the listed candidates — e.g. "499" for the planet Mars — or a more specific name when it is not listed.',
+      when: 'A name matches multiple Horizons major bodies, spacecraft or small-body records (e.g. Halley). The message lists up to 20 candidates and the total.',
+      recovery: AMBIGUOUS_DESIGNATION_RECOVERY,
       thrownBy: 'service',
     },
     {
@@ -374,10 +421,8 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
     {
       reason: 'request_rejected',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'JPL Horizons refused a request parameter value with HTTP 400 — the same answer on every attempt. The message names the input that parameter carries.',
-      // Verbatim the hint HorizonsService throws with.
-      recovery:
-        'Horizons refuses this request the same way on every attempt, so do not retry it unchanged: correct the input the message names — the designation as a record-resolving form such as "433;", or the start, stop, step, or observer coordinates — then call again.',
+      when: 'JPL Horizons rejected a request parameter with HTTP 400 or reported a designation syntax error with HTTP 200.',
+      recovery: REQUEST_REJECTED_RECOVERY,
       thrownBy: 'service',
     },
     {
@@ -390,15 +435,16 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
     {
       reason: 'horizons_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The JPL Horizons API failed after retries.',
+      when: 'JPL Horizons failed after retries or omitted the requested sample or the target name needed for verification.',
       retryable: true,
       recovery: 'JPL Horizons is degraded or timed out; retry in a few minutes.',
-      thrownBy: 'service',
     },
   ],
 
   async handler(input, ctx) {
     const svc = getHorizonsService();
+    const ephemeris = getEphemerisService();
+    const zone = ephemeris.resolveTimezone(input.timezone || getServerConfig().defaultTimezone);
     /**
      * Validate caller-supplied timestamps before they reach `new Date(...).toISOString()`,
      * which throws an opaque RangeError on an unparseable string, and before a day-of-month
@@ -407,7 +453,7 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
      * Horizons covers historical and future epochs far outside its 1900–2100 high-accuracy
      * span, so the only years this tool rejects are the ones Horizons cannot read (below).
      */
-    const startInstant = input.start === undefined ? new Date() : parseIsoInstant(input.start);
+    const startInstant = input.start ? parseIsoInstant(input.start) : new Date();
     if (startInstant === undefined) {
       throw ctx.fail(
         'invalid_time',
@@ -421,10 +467,9 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
      * raw re-parse read it in the host's zone instead, so the generated `STOP_TIME` moved
      * with the deployment and landed in a different frame than the start it came from.
      */
-    const stopInstant =
-      input.stop === undefined
-        ? new Date(startInstant.getTime() + 24 * 3600 * 1000)
-        : parseIsoInstant(input.stop);
+    const stopInstant = !input.stop
+      ? new Date(startInstant.getTime() + 24 * 3600 * 1000)
+      : parseIsoInstant(input.stop);
     if (stopInstant === undefined) {
       throw ctx.fail(
         'invalid_time',
@@ -446,7 +491,7 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
      * would cost an upstream request to learn nothing, or — below 0100 — answer for a
      * different century.
      */
-    const stopNote = input.stop === undefined ? ' (the default, 24 hours after start)' : '';
+    const stopNote = input.stop ? '' : ' (the default, 24 hours after start)';
     for (const [name, instant, iso, note] of [
       ['start', startInstant, start, ''],
       ['stop', stopInstant, stop, stopNote],
@@ -463,13 +508,15 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
     }
     /**
      * A stop equal to start asks for one row, as when the only remaining sample is at stop.
-     * Horizons refuses equal START_TIME and STOP_TIME, so the request closes one millisecond
-     * later, a window holding the start row and no other. The last millisecond of 9999 has
-     * no readable instant after it.
+     * Horizons refuses equal bounds. A 1 ms window can collapse to its closing instant
+     * for fractional historical timestamps. Keep a 2 ms gap where the calendar permits
+     * it, still far shorter than the smallest allowed step (one minute).
      */
     const singleInstant = stopInstant.getTime() === startInstant.getTime();
-    const closingStop = singleInstant ? new Date(startInstant.getTime() + 1) : stopInstant;
-    if (!isHorizonsYear(closingStop)) {
+    const closingStop = singleInstant
+      ? new Date(Math.min(startInstant.getTime() + 2, Date.UTC(MAX_HORIZONS_YEAR + 1, 0, 1) - 1))
+      : stopInstant;
+    if (singleInstant && closingStop <= startInstant) {
       throw ctx.fail(
         'invalid_time',
         `start and stop "${start}" leave no later instant in year 9999 to close the request, the last calendar year JPL Horizons reads.`,
@@ -481,7 +528,8 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
      * Sent unquoted, the whole name reaches the search and still matches nothing. No form
      * of the name reaches the object; its designation form resolves instead.
      */
-    if (input.designation.includes("'")) {
+    const { command, name } = parseDesignation(input.designation);
+    if (command.includes("'")) {
       throw ctx.fail(
         'body_not_found',
         `Designation "${input.designation}" contains an apostrophe, which the JPL Horizons search cannot match. Use a record-resolving form instead, such as "DES=6P;CAP" for 6P/d'Arrest.`,
@@ -492,7 +540,7 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
      * accented name, a typographic apostrophe, a control character — so no spelling with one
      * reaches the search; the object's number or designation form does.
      */
-    if (/[^\x20-\x7e]/.test(input.designation)) {
+    if (/[^\x20-\x7e]/.test(command)) {
       throw ctx.fail(
         'body_not_found',
         `Designation "${input.designation}" contains a character outside printable ASCII, the only characters JPL Horizons accepts. Use a record-resolving form instead, such as "2867;" for the asteroid 2867 Šteins or "DES=6P;CAP" for the comet 6P/d'Arrest.`,
@@ -526,7 +574,8 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
         `Observer elevation ${input.elevation} m is outside the range JPL Horizons accepts for an observer: more than ${MIN_OBSERVER_ELEVATION_M} and less than ${MAX_OBSERVER_ELEVATION_M} meters.`,
       );
     }
-    const step = parseStep(input.step);
+    const stepText = input.step || DEFAULT_STEP;
+    const step = parseStep(stepText);
     if (!step) {
       throw ctx.fail(
         'invalid_step',
@@ -542,21 +591,31 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
     const page = singleInstant
       ? { stop: closingStop.toISOString(), bounded: false }
       : pageStop(start, stop, step, limit);
-    const result = await svc.ephemeris(
-      input.designation,
-      start,
-      page.stop,
-      input.step,
-      limit,
-      ctx,
-      observer,
-    );
+    const result = await svc.ephemeris(command, start, page.stop, stepText, limit, ctx, observer);
+    if (name && !result.targetName) {
+      throw ctx.fail(
+        'horizons_unavailable',
+        `JPL Horizons returned no target name to verify designation "${input.designation}".`,
+      );
+    }
+    if (name && result.targetName && !matchesTarget(name, result.targetName)) {
+      throw ctx.fail(
+        'body_not_found',
+        `The name in designation "${input.designation}" does not match the resolved Horizons target "${result.targetName}".`,
+      );
+    }
     /**
      * A single-instant request returns at most the row at `start`. Horizons closes some
      * year-step spans with an extra row at STOP_TIME when the next on-series instant falls
-     * past it, and STOP_TIME here is the 1 ms closing instant, not a sample the caller asked for.
+     * past it. A synthetic closing instant is not a sample the caller asked for.
      */
     const points = singleInstant ? result.points.filter((p) => p.timeUtc === start) : result.points;
+    if (singleInstant && points.length === 0) {
+      throw ctx.fail(
+        'horizons_unavailable',
+        `JPL Horizons omitted the requested sample at ${start}.`,
+      );
+    }
     ctx.log.info('Fetched Horizons ephemeris', {
       designation: input.designation,
       points: points.length,
@@ -566,7 +625,7 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
      * The service marks a page truncated when it sees a row past the cap. Under a bounded
      * stop that row is the last one requested, so a dropped row leaves the cap unreached
      * with nothing after it — yet the series still continues whenever one step past the
-     * last point lies inside the requested span. A closing row in the 1 ms window of a
+     * last point lies inside the requested span. A closing row in the short window of a
      * single-instant call is outside the requested span and never signals a continuation.
      */
     const endsAt = points.at(-1)?.timeUtc;
@@ -611,7 +670,7 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
        * never repeat the last returned sample, even when a dropped row shortens a page.
        */
       // Otherwise the next call would compute a new 24-hour span from its new start.
-      const resumeStop = input.stop === undefined ? ` and stop set to ${stop}` : '';
+      const resumeStop = input.stop ? '' : ` and stop set to ${stop}`;
       caveats.push(
         `Capped at ${limit} rows${endsAt ? `, ending at ${endsAt}` : ''}. To retrieve the omitted samples, re-call with start set to ${resumeFrom ?? 'one step past that instant'}${resumeStop} — Horizons includes the start instant in its output, so resuming at the last row returned repeats it — or split the requested range into smaller adjacent spans; keep the same step either way and repeat until truncated is false. Widening the step is not equivalent — it discards samples the original range asked for.`,
       );
@@ -630,20 +689,28 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
     if (caveats.length > 0) ctx.enrich.notice(caveats.join(' '));
 
     const out: EphemerisOutputType = {
-      designation: result.designation,
+      designation: input.designation,
       ...(result.targetName ? { target_name: result.targetName } : {}),
-      points: points.map((p) => ({
-        time_utc: p.timeUtc,
-        ra_hours: p.raHours,
-        dec_degrees: p.decDegrees,
-        distance_au: p.distanceAu,
-        magnitude: p.magnitude,
-        constellation: p.constellation,
-        sun_elongation_degrees: p.sunElongationDegrees,
-        visibility: p.visibility,
-        ...(p.altitudeDegrees !== undefined ? { altitude_degrees: p.altitudeDegrees } : {}),
-        ...(p.azimuthDegrees !== undefined ? { azimuth_degrees: p.azimuthDegrees } : {}),
-      })),
+      points: points.map((p) => {
+        const row: EphemerisOutputType['points'][number] = {
+          time_utc: p.timeUtc,
+          ra_hours: p.raHours,
+          dec_degrees: p.decDegrees,
+          distance_au: p.distanceAu,
+          magnitude: p.magnitude,
+          constellation: p.constellation,
+          sun_elongation_degrees: p.sunElongationDegrees,
+          visibility: p.visibility,
+          moon_separation_degrees: p.moonSeparationDegrees,
+          moon_illuminated_fraction: p.moonIlluminatedFraction,
+        };
+        if (zone) row.time_local = ephemeris.formatLocal(new Date(p.timeUtc), zone, 'milliseconds');
+        if (p.skyCondition !== undefined) row.sky_condition = p.skyCondition;
+        if (p.moonAboveHorizon !== undefined) row.moon_above_horizon = p.moonAboveHorizon;
+        if (p.altitudeDegrees !== undefined) row.altitude_degrees = p.altitudeDegrees;
+        if (p.azimuthDegrees !== undefined) row.azimuth_degrees = p.azimuthDegrees;
+        return row;
+      }),
     };
     return out;
   },
@@ -666,8 +733,18 @@ export const getEphemerisTool = tool('astronomy_get_ephemeris', {
       const elongation =
         p.sun_elongation_degrees === null ? 'n/a' : num(p.sun_elongation_degrees, 1, '°');
       const side = p.visibility === null ? '' : ` ${p.visibility}`;
+      const local = p.time_local ? ` (${p.time_local})` : '';
+      const separation =
+        p.moon_separation_degrees === null ? 'n/a' : num(p.moon_separation_degrees, 1, '°');
+      const illuminated =
+        p.moon_illuminated_fraction === null ? 'n/a' : pct(p.moon_illuminated_fraction, 1);
+      const sky = p.sky_condition === undefined ? '' : `, sky ${p.sky_condition ?? 'n/a'}`;
+      const moon =
+        p.moon_above_horizon === undefined
+          ? ''
+          : `, Moon ${p.moon_above_horizon === null ? 'n/a' : p.moon_above_horizon ? 'up' : 'down'}`;
       lines.push(
-        `- ${p.time_utc}: RA ${num(p.ra_hours, 4, ' h')}, Dec ${num(p.dec_degrees, 4, '°')}, ${sig(p.distance_au, 6, ' AU')}, mag ${p.magnitude === null ? 'n/a' : num(p.magnitude, 1)}, ${p.constellation.name} (${p.constellation.abbreviation}), elong ${elongation}${side}${altAz}`,
+        `- ${p.time_utc}${local}: RA ${num(p.ra_hours, 4, ' h')}, Dec ${num(p.dec_degrees, 4, '°')}, ${sig(p.distance_au, 6, ' AU')}, mag ${p.magnitude === null ? 'n/a' : num(p.magnitude, 1)}, ${p.constellation.name} (${p.constellation.abbreviation}), elong ${elongation}${side}${altAz}, Moon separation ${separation}, illuminated ${illuminated}${sky}${moon}`,
       );
     }
     return [{ type: 'text', text: lines.join('\n') }];

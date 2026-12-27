@@ -45,6 +45,8 @@ export interface SatellitePass {
 }
 
 export interface SatellitePassResult {
+  /** UTC epoch of the selected OMM record, retaining all fractional seconds. */
+  elementSetEpochUtc: string;
   noradId: number;
   passes: SatellitePass[];
   /**
@@ -84,7 +86,7 @@ export const OmmRecordSchema = z.object({
   BSTAR: OmmNumber,
   ECCENTRICITY: OmmNumber,
   ELEMENT_SET_NO: OmmNumber,
-  EPOCH: z.string(),
+  EPOCH: z.iso.datetime({ local: true }),
   INCLINATION: OmmNumber,
   MEAN_ANOMALY: OmmNumber,
   MEAN_MOTION: OmmNumber,

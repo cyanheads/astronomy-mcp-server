@@ -1,8 +1,8 @@
 /**
  * @fileoverview Server-specific configuration for astronomy-mcp-server.
  *   Lazy-parsed Zod schema mapping optional env vars to the extension gates and
- *   HTTP endpoint overrides. The keyless offline core needs no configuration;
- *   every variable here is optional and exists only for the two gated extensions.
+ *   HTTP endpoint overrides. The offline core needs no configuration. A default
+ *   timezone applies to both core and extension tools that return local times.
  * @module config/server-config
  */
 
@@ -10,7 +10,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
-  /** Gate the astronomy_get_ephemeris tool (JPL Horizons). Off by default. */
+  /** Gate JPL Horizons ephemerides and Earth close approaches. Off by default. */
   enableHorizons: z.stringbool().default(false),
   /** Gate the astronomy_get_satellite_passes tool (CelesTrak GP/OMM + SGP4). Off by default. */
   enableSatellites: z.stringbool().default(false),
@@ -20,7 +20,7 @@ const ServerConfigSchema = z.object({
   celestrakBaseUrl: z.string().default('https://celestrak.org/NORAD/elements/gp.php'),
   /** Optional fallback IANA timezone when a tool call omits `timezone`. Unset = UTC-only output. */
   defaultTimezone: z.string().optional(),
-  /** HTTP timeout (ms) for Horizons and CelesTrak requests. */
+  /** HTTP timeout (ms) for JPL and CelesTrak requests. */
   requestTimeoutMs: z.coerce.number().default(15000),
   /** In-process element-set cache TTL (ms). Default 2h — respects CelesTrak's refetch guidance. */
   tleCacheTtlMs: z.coerce.number().default(7200000),

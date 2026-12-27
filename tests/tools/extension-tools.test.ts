@@ -175,8 +175,8 @@ function mergedEphemerisOutput(domain: EphemerisOutputType, ctx: Context) {
 
 /**
  * Build a Horizons OBSERVER CSV block. Geocentric layout:
- * date,flag,flag,RA,Dec,APmag,S-brt,delta,deldot,S-O-T,/r. A row that stops at deldot is
- * the layout without quantity 23, which still parses, with no Sun elongation.
+ * date,flag,flag,RA,Dec,APmag,S-brt,delta,deldot,S-O-T,/r,T-O-M,MN_Illu%.
+ * Rows ending at deldot lack both the Sun and Moon pairs.
  */
 function horizonsGeocentric(rows: string[]): string {
   return ['Some header text', 'JPL Horizons response', '$$SOE', ...rows, '$$EOE', 'trailer'].join(
@@ -184,7 +184,7 @@ function horizonsGeocentric(rows: string[]): string {
   );
 }
 
-/** Build a Horizons OBSERVER CSV with an observer (adds Az,El columns after Dec; S-O-T,/r still last). */
+/** Build a Horizons OBSERVER CSV with an observer (adds Az,El columns after Dec). */
 function horizonsTopocentric(rows: string[]): string {
   return ['header', '$$SOE', ...rows, '$$EOE'].join('\n');
 }
@@ -208,10 +208,10 @@ describe('astronomy_get_ephemeris — happy path', () => {
   it('parses a geocentric ephemeris into RA/Dec/distance/magnitude points', async () => {
     // date, solar-flag, lunar-flag, RA(deg), Dec(deg), APmag, S-brt, delta(AU), deldot
     stubFetch(
-      horizonsGeocentric([
+      `Target body name: 433 Eros (A898 PA)\n${horizonsGeocentric([
         '2024-Jan-01 00:00:00.0000, , , 45.000000, 12.500000, 9.50, 5.0, 1.500000, 0.0',
         '2024-Jan-01 01:00:00.0000, , , 45.100000, 12.520000, 9.51, 5.0, 1.501000, 0.0',
-      ]),
+      ])}`,
     );
     const ctx = createMockContext({ errors: getEphemerisTool.errors });
     const input = getEphemerisTool.input.parse({
@@ -234,7 +234,7 @@ describe('astronomy_get_ephemeris — happy path', () => {
   });
 
   it('requests az/el (QUANTITIES 4) and returns a finite distance + alt/az for a topocentric observer', async () => {
-    // The #1 repro: an observer call must request QUANTITIES '1,4,9,20,23' so the response
+    // The #1 repro: an observer call must request QUANTITIES '1,4,9,20,23,25' so the response
     // carries the Az/El columns parseRow reads. Without '4' the columns shift left, delta
     // lands undefined → distance_au NaN → SerializationError. With observer the layout is
     // date,flag,flag,RA,Dec,Az,El,APmag,S-brt,delta,deldot.
@@ -250,14 +250,14 @@ describe('astronomy_get_ephemeris — happy path', () => {
     vi.stubGlobal('fetch', fetchSpy);
     const ctx = createMockContext({ errors: getEphemerisTool.errors });
     const input = getEphemerisTool.input.parse({
-      designation: '433 Eros',
+      designation: '433;',
       ...SEATTLE,
       start: '2024-01-01T00:00:00Z',
       stop: '2024-01-01T01:00:00Z',
     });
     const result = await getEphemerisTool.handler(input, ctx);
     expect(decodeURIComponent(String(fetchSpy.mock.calls[0]?.[0]))).toContain(
-      "QUANTITIES='1,4,9,20,23'",
+      "QUANTITIES='1,4,9,20,23,25'",
     );
     expect(Number.isFinite(result.points[0]?.distance_au)).toBe(true);
     expect(result.points[0]?.distance_au).toBeCloseTo(1.5, 5);
@@ -265,7 +265,7 @@ describe('astronomy_get_ephemeris — happy path', () => {
     expect(result.points[0]?.azimuth_degrees).toBeCloseTo(180, 5);
   });
 
-  it('omits the az/el quantity for a geocentric call (QUANTITIES 1,9,20,23)', async () => {
+  it('omits the az/el quantity for a geocentric call (QUANTITIES 1,9,20,23,25)', async () => {
     const fetchSpy = vi.fn(
       async (_url: string | URL) =>
         new Response(
@@ -278,13 +278,13 @@ describe('astronomy_get_ephemeris — happy path', () => {
     vi.stubGlobal('fetch', fetchSpy);
     const ctx = createMockContext({ errors: getEphemerisTool.errors });
     const input = getEphemerisTool.input.parse({
-      designation: '433 Eros',
+      designation: '433;',
       start: '2024-01-01T00:00:00Z',
     });
     await getEphemerisTool.handler(input, ctx);
     const url = decodeURIComponent(String(fetchSpy.mock.calls[0]?.[0]));
-    expect(url).toContain("QUANTITIES='1,9,20,23'");
-    expect(url).not.toContain("QUANTITIES='1,4,9,20,23'");
+    expect(url).toContain("QUANTITIES='1,9,20,23,25'");
+    expect(url).not.toContain("QUANTITIES='1,4,9,20,23,25'");
   });
 
   it('preserves a null magnitude when Horizons reports "n.a." (sparse payload)', async () => {
@@ -295,7 +295,7 @@ describe('astronomy_get_ephemeris — happy path', () => {
     );
     const ctx = createMockContext({ errors: getEphemerisTool.errors });
     const input = getEphemerisTool.input.parse({
-      designation: '1P/Halley',
+      designation: 'DES=1P;CAP',
       start: '2024-01-01T00:00:00Z',
     });
     const result = await getEphemerisTool.handler(input, ctx);
@@ -333,7 +333,7 @@ describe('astronomy_get_ephemeris — happy path', () => {
     stubFetch(horizonsGeocentric(rows));
     const ctx = createMockContext({ errors: getEphemerisTool.errors });
     const input = getEphemerisTool.input.parse({
-      designation: '433 Eros',
+      designation: '433;',
       start: '2024-01-01T00:00:00Z',
       step: '10m',
     });
@@ -374,9 +374,9 @@ describe('astronomy_get_ephemeris — happy path', () => {
 
   it('format() renders the designation, point count, and per-point coordinates', async () => {
     stubFetch(
-      horizonsGeocentric([
+      `Target body name: 433 Eros (A898 PA)\n${horizonsGeocentric([
         '2024-Jan-01 00:00:00.0000, , , 45.000000, 12.500000, 9.50, 5.0, 1.500000, 0.0',
-      ]),
+      ])}`,
     );
     const ctx = createMockContext({ errors: getEphemerisTool.errors });
     const input = getEphemerisTool.input.parse({ designation: '433 Eros' });
@@ -505,7 +505,7 @@ describe('astronomy_get_ephemeris — the Horizons request behind the advertised
       START_TIME: `'${SENT_START}'`,
       STOP_TIME: `'${SENT_STOP}'`,
       STEP_SIZE: `'${SPAN.step}'`,
-      QUANTITIES: "'1,4,9,20,23'",
+      QUANTITIES: "'1,4,9,20,23,25'",
       CSV_FORMAT: 'YES',
       ANG_FORMAT: 'DEG',
       EXTRA_PREC: 'YES',
@@ -530,7 +530,7 @@ describe('astronomy_get_ephemeris — the Horizons request behind the advertised
       START_TIME: `'${SENT_START}'`,
       STOP_TIME: `'${SENT_STOP}'`,
       STEP_SIZE: `'${SPAN.step}'`,
-      QUANTITIES: "'1,9,20,23'",
+      QUANTITIES: "'1,9,20,23,25'",
       CSV_FORMAT: 'YES',
       ANG_FORMAT: 'DEG',
       EXTRA_PREC: 'YES',
@@ -1220,7 +1220,7 @@ describe('astronomy_get_ephemeris — the request asks Horizons for one page', (
     expect(final.structuredContent).toMatchObject({ shown: 1, cap: 1, truncated: false });
     expect(output.parse(final.structuredContent).notice).toBeUndefined();
     expect(JSON.stringify(final.content)).toContain(`${originalStop}: RA`);
-    expect(sentStopTime(spy, 2)).toBe('2026-01-02T00:00:00.001Z');
+    expect(sentStopTime(spy, 2)).toBe('2026-01-02T00:00:00.002Z');
     expect(spy).toHaveBeenCalledTimes(3);
   });
 
@@ -1531,10 +1531,10 @@ describe('astronomy_get_ephemeris — the request asks Horizons for one page', (
     expect(first.resume).toBe(stop);
 
     // The advertised continuation, end to end. It asks for the single instant at the stop,
-    // sent as a 1 ms window; a stub that also closes that window with a row at STOP_TIME
+    // sent as a 2 ms window. A stub that also closes that window with a row at STOP_TIME
     // must still yield exactly the one row the first page left out.
     const second = await pageThrough(String(first.resume), stop, '1y');
-    expect(sentStopTime(spy, 1)).toBe(new Date(Date.parse(stop) + 1).toISOString());
+    expect(sentStopTime(spy, 1)).toBe(new Date(Date.parse(stop) + 2).toISOString());
     expect(second.times).toEqual([stop]);
     expect(second.merged).toMatchObject({ truncated: false, shown: 1 });
   });
@@ -1543,15 +1543,12 @@ describe('astronomy_get_ephemeris — the request asks Horizons for one page', (
     'answers a stop equal to start at step "%s" with the one row at that instant',
     async (step) => {
       /**
-       * Horizons refuses START_TIME equal to STOP_TIME, so the request closes one millisecond
-       * later. The stub also closes that window with a row at STOP_TIME, the row Horizons
-       * appends to some year-step spans, so only the row at start may come back. Probed live
-       * on year and month steps (COMMAND='10', 2101-03-01 and 2096-02-29 with a 1 ms window),
-       * Horizons printed the start row alone.
+       * Some calendar steps append a closing row. Only the requested start belongs
+       * to a single-instant result, even when Horizons prints both ends.
        */
       const spy = stubHorizonsSeries({ appendStopRow: true });
       const page = await pageThrough('2101-03-01T00:00:00Z', '2101-03-01T00:00:00Z', step);
-      expect(sentStopTime(spy)).toBe('2101-03-01T00:00:00.001Z');
+      expect(sentStopTime(spy)).toBe('2101-03-01T00:00:00.002Z');
       expect(page.times).toEqual(['2101-03-01T00:00:00.000Z']);
       expect(page.merged).toMatchObject({ truncated: false, shown: 1, cap: 200 });
       expect(page.merged.notice).toBeUndefined();
@@ -1958,7 +1955,7 @@ const HORIZONS_BAD_DATE = [
 
 /**
  * Horizons' answer to a designation its small-body index does not hold, transcribed from a
- * live `COMMAND='433 Eros'` request — the bare-name form the tool description warns about.
+ * live `COMMAND='433 Eros'` request before catalog normalization.
  */
 const HORIZONS_NO_MATCH = [
   'API VERSION: 1.2',
@@ -2279,7 +2276,7 @@ describe('astronomy_get_ephemeris — a designation containing an apostrophe', (
    * arrives and still matches nothing. The comet resolves only by its designation form, so
    * the tool refuses the name before any request and says which form works.
    */
-  it.each([["6P/d'Arrest"], ["d'Arrest"], ["O'Brien"]])(
+  it.each([["NAME=d'Arrest;"], ["d'Arrest"], ["O'Brien"]])(
     'fails body_not_found for %s without reaching Horizons, on both surfaces',
     async (designation) => {
       const fetchSpy = vi.fn(async () => new Response('unused', { status: 200 }));
@@ -2341,8 +2338,8 @@ describe('astronomy_get_ephemeris — a designation outside printable ASCII', ()
    */
   it.each([
     ['Šteins'],
-    ['2867 Šteins'],
-    ['6P/d’Arrest'],
+    ['NAME=Šteins;'],
+    ['6P/d’Arrest;'],
     ['‘Oumuamua'],
     ['dʼArrest'],
     [`433;${String.fromCharCode(0x7f)}`],
@@ -3082,12 +3079,16 @@ describe('astronomy_get_ephemeris — constellation and Sun elongation on each r
     ]);
     const [, ...lines] = firstText(result).split('\n');
     expect(lines[0]).toBe(
-      '- 2026-11-05T00:00:00.000Z: RA 23.4211 h [23.42111682093333], Dec 13.6446° [13.644611587], 0.934886 AU [0.93488558120166], mag 16.8 [16.768], Pegasus (Peg), elong 133.2° [133.176] evening',
+      '- 2026-11-05T00:00:00.000Z: RA 23.4211 h [23.42111682093333], Dec 13.6446° [13.644611587], 0.934886 AU [0.93488558120166], mag 16.8 [16.768], Pegasus (Peg), elong 133.2° [133.176] evening, Moon separation n/a, illuminated n/a',
     );
     // The Sun is aligned with its own center (/?), so the row names no side.
-    expect(lines[1]).toMatch(/, Libra \(Lib\), elong 0\.0°$/);
+    expect(lines[1]).toMatch(
+      /, Libra \(Lib\), elong 0\.0°, Moon separation n\/a, illuminated n\/a$/,
+    );
     // No S-O-T value: the gap renders as n/a, never as a number.
-    expect(lines[2]).toMatch(/, Pegasus \(Peg\), elong n\/a$/);
+    expect(lines[2]).toMatch(
+      /, Pegasus \(Peg\), elong n\/a, Moon separation n\/a, illuminated n\/a$/,
+    );
   });
 
   it('renders a topocentric row with the side before the alt/az, every exact value carried', async () => {
@@ -3612,6 +3613,7 @@ describe('astronomy_get_satellite_passes — happy path', () => {
     const block = getSatellitePassesTool.format!({
       norad_id: 25544,
       satellite_name: 'ISS (ZARYA)',
+      element_set_epoch_utc: '2024-01-01T12:00:00.000Z',
       passes: [
         {
           rise_utc: '2024-01-01T00:00:00.000Z',
@@ -5220,6 +5222,7 @@ describe('astronomy_get_satellite_passes — name resolution edge cases', () => 
     const block = getSatellitePassesTool.format!({
       norad_id: 25544,
       satellite_name: 'ISS (ZARYA)',
+      element_set_epoch_utc: '2024-01-01T12:00:00.000000Z',
       resolved_from_name: 'ISS',
       passes: [],
     })[0];
@@ -5248,12 +5251,22 @@ describe('astronomy_get_satellite_passes — name resolution edge cases', () => 
       visible_end_azimuth_degrees: 120,
     };
     const heading = (passes: (typeof pass)[]) => {
-      const block = getSatellitePassesTool.format!({ norad_id: 25544, passes })[0];
+      const block = getSatellitePassesTool.format!({
+        norad_id: 25544,
+        element_set_epoch_utc: '2024-01-01T12:00:00.000000Z',
+        passes,
+      })[0];
       return (block && block.type === 'text' ? block.text : '').split('\n')[0];
     };
-    expect(heading([pass])).toBe('## (NORAD 25544) — 1 visible pass');
-    expect(heading([pass, pass])).toBe('## (NORAD 25544) — 2 visible passes');
-    expect(heading([])).toBe('## (NORAD 25544) — 0 visible passes');
+    expect(heading([pass])).toBe(
+      '## (NORAD 25544) — 1 visible pass · epoch 2024-01-01T12:00:00.000000Z',
+    );
+    expect(heading([pass, pass])).toBe(
+      '## (NORAD 25544) — 2 visible passes · epoch 2024-01-01T12:00:00.000000Z',
+    );
+    expect(heading([])).toBe(
+      '## (NORAD 25544) — 0 visible passes · epoch 2024-01-01T12:00:00.000000Z',
+    );
   });
 });
 
